@@ -1515,6 +1515,34 @@ static float CCircuitAI_GetFriendlyCostIn(CCircuitAI* circuit, const AIFloat3& p
 	return cost;
 }
 
+// allied (other teams', not ours) metal a blast would kill: each unit by its distance from the centre (linear falloff to the
+// edge) against its current health, as nukes.as KilledM prices theirs (11-24 scenario: full cost in radius vetoed strikes
+// that harmed no one and kept ones that killed the allies)
+static float CCircuitAI_GetAllyBlastM(CCircuitAI* circuit, const AIFloat3& pos, float radius, float damage)
+{
+	if (!utils::is_valid(pos) || (radius <= 0.f) || (damage <= 0.f)) {
+		return 0.f;
+	}
+	circuit->UpdateFriendlyUnits();
+	auto& units = circuit->GetCallback()->GetFriendlyUnitsIn(pos, radius);
+	float m = 0.f;
+	for (springai::Unit* u : units) {
+		CAllyUnit* au = (u != nullptr) ? circuit->GetFriendlyUnit(u) : nullptr;
+		if ((au == nullptr) || (au->GetCircuitDef() == nullptr) || (u->GetTeam() == circuit->GetTeamId())) {
+			continue;
+		}
+		const float d = au->GetPos(circuit->GetLastFrame()).distance2D(pos);
+		if (d >= radius) {
+			continue;
+		}
+		const float dmg = damage * (1.f - d / radius);
+		const float hp = std::max(u->GetHealth(), 1.f);
+		m += au->GetCircuitDef()->GetCostM() * std::min(1.f, dmg / hp);
+	}
+	utils::free(units);
+	return m;
+}
+
 static float CCircuitAI_GetWreckValueAt(CCircuitAI* circuit, const AIFloat3& pos, float radius)
 {
 	return circuit->GetWreckValueAt(pos, radius);
@@ -1894,6 +1922,35 @@ static bool IsHeldEat(CCircuitAI* circuit, IUnitTask* cur)
 
 // apex: enemies in LOS within radius of pos that a lathe could reclaim -- the def allows it and the unit is not
 // cloaked. Eight floats each: id, def, x, y, z, health / max health, radius, 1 if a nanoframe.
+// apex: the pair loop of splash.as SplashRefresh, in the script's order and arithmetic: every pair of points nearer
+// than near.length() * binSize adds 2 to its distance bin and both points' weights to the same bin of nearM.
+// 300 points are 45k pairs, a burst every ten seconds that the script ran in milliseconds.
+static void CCircuitAI_PairBins(CCircuitAI* circuit, const CScriptArray* p, const CScriptArray* w, float binSize,
+		CScriptArray* nearN, CScriptArray* nearM)
+{
+	if ((p == nullptr) || (w == nullptr) || (nearN == nullptr) || (nearM == nullptr) || (binSize <= 0.f)) {
+		return;
+	}
+	const asUINT n = std::min(p->GetSize(), w->GetSize());
+	const asUINT bins = std::min(nearN->GetSize(), nearM->GetSize());
+	const float reach = float(bins) * binSize;
+	for (asUINT i = 0; i < n; ++i) {
+		const AIFloat3& pi = *static_cast<const AIFloat3*>(p->At(i));
+		const float wi = *static_cast<const float*>(w->At(i));
+		for (asUINT j = i + 1; j < n; ++j) {
+			const AIFloat3& pj = *static_cast<const AIFloat3*>(p->At(j));
+			const float dd = pi.distance2D(pj);
+			if (dd < reach) {
+				const asUINT b = asUINT(int(dd / binSize));
+				if (b < bins) {
+					*static_cast<float*>(nearN->At(b)) += 2.f;
+					*static_cast<float*>(nearM->At(b)) += wi + *static_cast<const float*>(w->At(j));
+				}
+			}
+		}
+	}
+}
+
 static CScriptArray* CCircuitAI_EnemiesToReclaimNear(CCircuitAI* circuit, const AIFloat3& pos, float radius)
 {
 	asITypeInfo* at = FloatArrayType();
@@ -2647,6 +2704,15 @@ static const std::string CCircuitDef_GetName(CCircuitDef* cdef)
 	return cdef->GetDef()->GetName();
 }
 
+// a unit def's customParams entry, "" when absent (the commander's spawnpad_unit names the build turret a lobby
+// option gives it at start)
+static const std::string CCircuitDef_GetCustomParam(CCircuitDef* cdef, const std::string& key)
+{
+	const std::map<std::string, std::string>& cp = cdef->GetDef()->GetCustomParams();
+	auto it = cp.find(key);
+	return (it != cp.end()) ? it->second : std::string();
+}
+
 static float CCircuitUnit_GetRulesParamFloat(CCircuitUnit* unit, const std::string& key, float defVal)
 {
 	return unit->GetUnit()->GetRulesParamFloat(key.c_str(), defVal);
@@ -2730,6 +2796,14 @@ static void IUnitTask_SetRaidGoal(IUnitTask* task, const AIFloat3& pos, float r)
 		&& (static_cast<IFighterTask*>(task)->GetFightType() == IFighterTask::FightType::RAID))
 	{
 		static_cast<CRaidTask*>(task)->SetGoal(pos, r);
+	}
+}
+
+// apex: safetynet.as -- the same order with no stock drop: a stock DEFEND or ATTACK pool sent to a gap or a breach.
+static void IUnitTask_SetNetMove(IUnitTask* task, const AIFloat3& pos, int until, bool fight)
+{
+	if ((task != nullptr) && (task->GetType() == IUnitTask::Type::FIGHTER)) {
+		static_cast<IFighterTask*>(task)->SetScriptMove(pos, until, fight);
 	}
 }
 
@@ -3141,6 +3215,7 @@ CInitScript::CInitScript(CScriptManager* scr, CCircuitAI* ai)
 	r = engine->RegisterObjectMethod("IUnitTask", "void SetRaidGoal(const AIFloat3& in, float)", asFUNCTION(IUnitTask_SetRaidGoal), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("IUnitTask", "bool IsRaidRefused() const", asFUNCTION(IUnitTask_IsRaidRefused), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("IUnitTask", "void SetScriptMove(const AIFloat3& in, int, bool)", asFUNCTION(IUnitTask_SetScriptMove), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("IUnitTask", "void SetNetMove(const AIFloat3& in, int, bool)", asFUNCTION(IUnitTask_SetNetMove), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("IUnitTask", "void SetKeepOut(const AIFloat3& in, float, int)", asFUNCTION(IUnitTask_SetKeepOut), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("IUnitTask", "bool IsFocusFight() const", asFUNCTION(IUnitTask_IsFocusFight), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("IUnitTask", "bool JoinOpen(CCircuitUnit@) const", asFUNCTION(IUnitTask_JoinOpen), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
@@ -3223,6 +3298,7 @@ CInitScript::CInitScript(CScriptManager* scr, CCircuitAI* ai)
 	r = engine->RegisterObjectMethod("CCircuitAI", "AIFloat3 GetBestRezPos(const AIFloat3& in, float, float) const", asFUNCTION(CCircuitAI_GetBestRezPos), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "float GetWreckValueAt(const AIFloat3& in, float) const", asFUNCTION(CCircuitAI_GetWreckValueAt), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "float GetFriendlyCostIn(const AIFloat3& in, float)", asFUNCTION(CCircuitAI_GetFriendlyCostIn), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitAI", "float GetAllyBlastM(const AIFloat3& in, float, float)", asFUNCTION(CCircuitAI_GetAllyBlastM), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "float GetFieldWorkAt(const AIFloat3& in, float) const", asFUNCTION(CCircuitAI_GetFieldWorkAt), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "float GetOwnRepairM() const", asFUNCTION(CCircuitAI_GetOwnRepairM), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "int GetWeaponStaticOwner(int) const", asMETHOD(CCircuitAI, GetWeaponStaticOwner), asCALL_THISCALL); ASSERT(r >= 0);
@@ -3272,6 +3348,7 @@ CInitScript::CInitScript(CScriptManager* scr, CCircuitAI* ai)
 	r = engine->RegisterObjectMethod("CCircuitAI", "int TurretsReclaim(CCircuitUnit@, int, int)", asFUNCTION(CCircuitAI_TurretsReclaim), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "int TurretsReclaimAlly(int, int, int)", asFUNCTION(CCircuitAI_TurretsReclaimAlly), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "array<float>@ EnemiesToReclaimNear(const AIFloat3& in, float)", asFUNCTION(CCircuitAI_EnemiesToReclaimNear), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitAI", "void PairBins(const array<AIFloat3>@+, const array<float>@+, float, array<float>@+, array<float>@+)", asFUNCTION(CCircuitAI_PairBins), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "float LatheJobRate(CCircuitUnit@)", asFUNCTION(CCircuitAI_LatheJobRate), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "int TurretsReclaimEnemy(int, const array<CCircuitUnit@>@+, int)", asFUNCTION(CCircuitAI_TurretsReclaimEnemy), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "float DefReclaimedM()", asFUNCTION(CCircuitAI_DefReclaimedM), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
@@ -3337,6 +3414,7 @@ CInitScript::CInitScript(CScriptManager* scr, CCircuitAI* ai)
 	r = engine->RegisterObjectMethod("CCircuitDef", "void TglAttribute(Type)", asMETHOD(CCircuitDef, TglAttribute), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "bool IsAttrAny(Mask) const", asMETHOD(CCircuitDef, IsAttrAny), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "const string GetName() const", asFUNCTION(CCircuitDef_GetName), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitDef", "const string GetCustomParam(const string&in) const", asFUNCTION(CCircuitDef_GetCustomParam), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectProperty("CCircuitDef", "const Id id", asOFFSET(CCircuitDef, id)); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "bool IsAvailable(int)", asMETHODPR(CCircuitDef, IsAvailable, (int) const, bool), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectProperty("CCircuitDef", "const int count", asOFFSET(CCircuitDef, count)); ASSERT(r >= 0);
@@ -3396,6 +3474,8 @@ CInitScript::CInitScript(CScriptManager* scr, CCircuitAI* ai)
 	r = engine->RegisterObjectMethod("CCircuitDef", "bool IsAlwaysHitDef() const", asMETHOD(CCircuitDef, IsAlwaysHit), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "bool IsDumbFireDef() const", asMETHOD(CCircuitDef, IsDumbFire), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "float GetRawDps() const", asMETHOD(CCircuitDef, GetRawDps), asCALL_THISCALL); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitDef", "float GetDpsVs(int) const", asMETHOD(CCircuitDef, GetDpsVs), asCALL_THISCALL); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitDef", "int GetArmorType() const", asMETHOD(CCircuitDef, GetArmorType), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "float GetRawDmg() const", asMETHOD(CCircuitDef, GetRawDmg), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "float GetRawSurfDps() const", asMETHOD(CCircuitDef, GetRawSurfDps), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "float GetRawAirDps() const", asMETHOD(CCircuitDef, GetRawAirDps), asCALL_THISCALL); ASSERT(r >= 0);
