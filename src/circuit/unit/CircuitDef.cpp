@@ -193,6 +193,15 @@ CCircuitDef::CCircuitDef(CCircuitAI* circuit, UnitDef* def, std::unordered_set<I
 	buildSpeed     = workerTime = def->GetBuildSpeed();
 	selfDCountdown = def->GetSelfDCountdown();
 	maxThisUnit    = def->GetMaxThisUnit();
+	{
+		// A unit the lobby disabled (BAR's unit_restrictions_* set customparams.modoption_blocked: no T2, no air,
+		// no converters...) can never be built, so it does not exist for us (his 11-25)
+		const std::map<std::string, std::string>& cp = def->GetCustomParams();
+		auto it = cp.find("modoption_blocked");
+		if ((it != cp.end()) && !it->second.empty() && (it->second != "0") && (it->second != "false")) {
+			maxThisUnit = 0;
+		}
+	}
 
 //	maxRange[static_cast<RangeT>(RangeType::MAX)] = def->GetMaxWeaponRange();
 	hasDGun         = def->CanManualFire();
@@ -669,6 +678,15 @@ CCircuitDef::CCircuitDef(CCircuitAI* circuit, UnitDef* def, std::unordered_set<I
 			}
 			if ((weaponCat & circuit->GetLandCategory()) && isLandWeapon) {
 				adjustDamage(armor.surfTypes, sD, sP);
+				if (dpsByArmor.size() < damages.size()) {
+					dpsByArmor.resize(damages.size(), 0.f);
+				}
+				for (size_t ty = 0; ty < damages.size(); ++ty) {
+					float one = wd->IsParalyzer() ? std::min(100.0f, damages[ty]) : damages[ty];
+					one *= std::pow(2.0f, (wd->IsDynDamageInverted() ? 1 : -1) * wd->GetDynDamageExp());
+					dpsByArmor[ty] += one * wd->GetSalvoSize()
+						/ (std::max(reloadTime, wd->IsStockpileable() ? wd->GetStockpileTime() : 0)) * scale;
+				}
 			}
 			if ((weaponCat & circuit->GetWaterCategory()) && isWaterWeapon) {
 				adjustDamage(armor.waterTypes, wD, wP);
