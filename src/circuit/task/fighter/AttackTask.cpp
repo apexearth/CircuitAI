@@ -808,6 +808,49 @@ bool CAttackTask::FlankStep(const AIFloat3& tgtPos, int key, int frame, AIFloat3
 	return false;
 }
 
+// A COUNTER OF THEIRS IS WORTH A LOSING FIGHT (his 12-10: what does killing it unlock?). A group carrying an offered
+// counter is fought when what dies plus the unlock beats the metal we lose, in a square-law fight read from the
+// strengths the refusal compares: at ours/theirs = r < 1 we lose all, they lose 1 - sqrt(1 - r^2) of theirs, and the
+// counter falls when that much of the group reaches its cost.
+float CAttackTask::UnlockAt(const AIFloat3& p) const
+{
+	float w = 0.f;
+	for (const auto& u : manager->GetCircuit()->GetMilitaryManager()->GetUnlockSpots()) {
+		if (p.SqDistance2D(u.first) < SQUARE(64.f)) {
+			w += u.second;
+		}
+	}
+	return w;
+}
+
+bool CAttackTask::UnlockPays(const std::vector<int>& gUnits, float gCost, float ours, float theirs)
+{
+	CCircuitAI* circuit = manager->GetCircuit();
+	if (circuit->GetMilitaryManager()->GetUnlockSpots().empty() || (theirs <= 0.f)) {
+		return false;
+	}
+	float ourM = 0.f;
+	for (CCircuitUnit* u : units) {
+		ourM += u->GetCircuitDef()->GetCostM();
+	}
+	const float r = std::min(ours / theirs, 1.f);
+	const float killed = gCost * (1.f - std::sqrt(std::max(1.f - r * r, 0.f)));
+	float gain = killed;
+	for (const ICoreUnit::Id eId : gUnits) {
+		CEnemyInfo* e = circuit->GetEnemyInfo(eId);
+		if (e != nullptr) {
+			gain += UnlockAt(e->GetPos()) * std::min(killed / std::max(e->GetCost(), 1.f), 1.f);
+		}
+	}
+	const bool pays = gain > ourM;
+	if ((gain > killed) && (circuit->GetLastFrame() >= unlockLogAt)) {
+		unlockLogAt = circuit->GetLastFrame() + FRAMES_PER_SEC * 10;
+		circuit->LOG("apex: atk-unlock t=%i lead=%s ourM=%.0f r=%.2f killed=%.0f gain=%.0f pays=%i",
+			circuit->GetTeamId(), leader->GetCircuitDef()->GetDef()->GetName(), ourM, r, killed, gain, pays ? 1 : 0);
+	}
+	return pays;
+}
+
 void CAttackTask::FindTarget()
 {
 	joinHeld = false;
@@ -835,6 +878,7 @@ void CAttackTask::FindTarget()
 	bool bestThreat = false;
 	int bestGroup = -1;
 	const auto& supSpots = circuit->GetMilitaryManager()->GetSupportSpots();
+	const auto& unlockSpots = circuit->GetMilitaryManager()->GetUnlockSpots();
 	const float sqOBDist = pos.SqDistance2D(basePos);  // Own to Base distance
 	float minSqDist = std::numeric_limits<float>::max();
 	bool hasGoodTarget = false;
@@ -1121,7 +1165,9 @@ void CAttackTask::FindTarget()
 		if (effPower <= groupInfl * scale * odds) {
 			effPower = std::max(effPower, std::max(sideAt(i), withUsPow()));
 		}
-		if ((effPower <= groupInfl * scale * odds) && (inflMap->GetInfluenceAt(group.pos) < INFL_SAFE)) {
+		if ((effPower <= groupInfl * scale * odds) && (inflMap->GetInfluenceAt(group.pos) < INFL_SAFE)
+			&& !UnlockPays(group.units, group.cost, effPower, groupInfl * scale * odds))
+		{
 			++refusedStrong;
 			const float bd = std::sqrt(sqBEDist);
 			if ((refD < 0.f) || (bd < refD)) {
@@ -1223,6 +1269,12 @@ void CAttackTask::FindTarget()
 						if (ePos.SqDistance2D(s.first) < SQUARE(reach)) {
 							sup = std::max(sup, s.second);
 						}
+					}
+				}
+				// A counter of theirs carries what killing it opens up for our other weapons (unlock.as).
+				for (const auto& u : unlockSpots) {
+					if (ePos.SqDistance2D(u.first) < SQUARE(64.f)) {
+						sup += u.second;
 					}
 				}
 				pull = std::max(enemy->GetCost() + sup, 1.f) / (edef->GetPower() + ownPow);

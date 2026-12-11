@@ -1178,6 +1178,13 @@ static int CEnemyManager_GetEnemyUnitLosAt(CEnemyManager* mgr, int idx)
 	return (e != nullptr) ? (int)e->GetData().losStatus : -1;
 }
 
+// the shield charge last seen (a player sees the dome's bar); its full charge before it was ever seen
+static float CEnemyManager_GetEnemyUnitShieldAt(CEnemyManager* mgr, int idx)
+{
+	CEnemyUnit* e = mgr->GetEnemyUnitAt(idx);
+	return (e != nullptr) ? e->GetShieldPower() : -1.f;
+}
+
 static int CEnemyManager_GetEnemyUnitDefAt(CEnemyManager* mgr, int idx)
 {
 	CEnemyUnit* e = mgr->GetEnemyUnitAt(idx);
@@ -2120,8 +2127,16 @@ static CScriptArray* CCircuitAI_PlotBlockers(CCircuitAI* circuit, CCircuitDef* d
 	const int facing = circuit->GetBaseGridFacing(pos);
 	AIFloat3 cell;
 	if (circuit->SnapToBaseGrid(pos, cell, def, facing)) {
-		const std::vector<CCircuitUnit*> nearby = circuit->GetOwnStructsNear(cell, radius);
+		// Frames too: a plant rising on the ground is not something a plot clears (12-09 Ancient Vault: the gantry
+		// was plotted over an advanced lab frame, its turret cleared, then dropped as cleared-no-fit). Null = skip.
+		std::vector<CCircuitUnit*> nearby;
+		circuit->GetOwnStructsNear(cell, radius, nearby, true);
 		found = circuit->GetTerrainManager()->BlockersOf(def, cell, facing, nearby, circuit->GetLastFrame());
+		for (CCircuitUnit* u : found) {
+			if (u->GetUnit()->IsBeingBuilt()) {
+				return nullptr;
+			}
+		}
 	}
 	CScriptArray* arr = CScriptArray::Create(at, found.size());
 	asUINT i = 0;
@@ -3529,6 +3544,7 @@ CInitScript::CInitScript(CScriptManager* scr, CCircuitAI* ai)
 	r = engine->RegisterObjectMethod("CCircuitDef", "bool IsDumbFireDef() const", asMETHOD(CCircuitDef, IsDumbFire), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "float GetRawDps() const", asMETHOD(CCircuitDef, GetRawDps), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "float GetDpsVs(int) const", asMETHOD(CCircuitDef, GetDpsVs), asCALL_THISCALL); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitDef", "float GetShieldDps() const", asMETHOD(CCircuitDef, GetShieldDps), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "int GetArmorType() const", asMETHOD(CCircuitDef, GetArmorType), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "float GetRawDmg() const", asMETHOD(CCircuitDef, GetRawDmg), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "float GetRawSurfDps() const", asMETHOD(CCircuitDef, GetRawSurfDps), asCALL_THISCALL); ASSERT(r >= 0);
@@ -3566,6 +3582,10 @@ CInitScript::CInitScript(CScriptManager* scr, CCircuitAI* ai)
 	r = engine->RegisterObjectMethod("CCircuitDef", "bool IsShieldDef() const", asMETHOD(CCircuitDef, IsShieldDef), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "float GetShieldRadius() const", asMETHOD(CCircuitDef, GetShieldRadius), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "float GetMaxShield() const", asMETHOD(CCircuitDef, GetMaxShield), asCALL_THISCALL); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitDef", "float GetShieldRegen() const", asMETHOD(CCircuitDef, GetShieldRegen), asCALL_THISCALL); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitDef", "int GetShieldIntercept() const", asMETHOD(CCircuitDef, GetShieldIntercept), asCALL_THISCALL); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitDef", "int GetShotShieldMask() const", asMETHOD(CCircuitDef, GetShotShieldMask), asCALL_THISCALL); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitDef", "float GetAntiCover() const", asMETHOD(CCircuitDef, GetAntiCover), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitUnit", "string GetActTrace() const", asMETHOD(CCircuitUnit, GetActTrace), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitUnit", "int GetDamagedWeapon() const", asMETHOD(CCircuitUnit, GetDamagedWeapon), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitUnit", "int GetDamagedFrame() const", asMETHOD(CCircuitUnit, GetDamagedFrame), asCALL_THISCALL); ASSERT(r >= 0);
@@ -3842,6 +3862,7 @@ void CInitScript::RegisterMgr()
 	r = engine->RegisterObjectMethod("CEnemyManager", "int GetEnemyUnitTotal() const", asFUNCTION(CEnemyManager_GetEnemyUnitTotal), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CEnemyManager", "int GetEnemyUnitIdAt(int) const", asFUNCTION(CEnemyManager_GetEnemyUnitIdAt), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CEnemyManager", "int GetEnemyUnitLosAt(int) const", asFUNCTION(CEnemyManager_GetEnemyUnitLosAt), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CEnemyManager", "float GetEnemyUnitShieldAt(int) const", asFUNCTION(CEnemyManager_GetEnemyUnitShieldAt), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CEnemyManager", "int GetEnemyUnitDefAt(int) const", asFUNCTION(CEnemyManager_GetEnemyUnitDefAt), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CEnemyManager", "AIFloat3 GetEnemyUnitPosAt(int) const", asFUNCTION(CEnemyManager_GetEnemyUnitPosAt), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CEnemyManager", "AIFloat3 GetEnemyUnitVelAt(int) const", asFUNCTION(CEnemyManager_GetEnemyUnitVelAt), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);

@@ -329,6 +329,11 @@ public:
 	int GetThreatRange(ThreatType type) const { return threatRange[static_cast<ThreatT>(type)]; }
 	float GetShieldRadius() const { return shieldRadius; }
 	float GetMaxShield() const { return maxShield; }
+	float GetShieldRegen() const { return shieldRegen; }
+	int GetShieldIntercept() const { return shieldIntercept; }
+	int GetShotShieldMask() const { return shotShieldMask; }
+	float GetShieldDps() const { return shieldDps; }  // a second off a shield's charge; -1 when no weapon names it  // OR of every weapon's interceptedByShieldType
+	float GetAntiCover() const { return antiCover; }
 	FireT GetFireState() const { return fireState; }
 	MoveT GetMoveState() const { return moveState; }
 	int GetReloadTime() const { return reloadTime; }
@@ -693,6 +698,11 @@ private:
 	float latStrideX = .0f;
 	float latStrideZ = .0f;
 	bool isAntiNukeW = false;
+	float antiCover = 0.f;
+	float shieldRegen = 0.f;
+	int shieldIntercept = 0;
+	int shotShieldMask = 0;
+	float shieldDps = -1.f;
 	bool isStockSpawner = false;
 	int stockLimit = 0;
 	float stockTime = 0.f;
