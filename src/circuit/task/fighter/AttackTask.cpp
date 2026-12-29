@@ -199,7 +199,7 @@ void CAttackTask::Update()
 {
 	if (IsStockTask()) {
 		StockUpdate();
-		if (!units.empty()) {
+		if (!units.empty() && !(manager->GetCircuit()->isSquadNet && !manager->GetCircuit()->isSquadLean)) {  // trial: the network alone says where an attack squad goes
 			ScriptMoveUpdate();  // apex: safetynet.as sends a stock pool to a gap or a breach; promotion and merge stay stock's
 		}
 		return;
@@ -1616,7 +1616,7 @@ void CAttackTask::ApplyTargetPath(const CQueryPathSingle* query, bool viaPath)
 void CAttackTask::FallbackFrontPos()
 {
 	CCircuitAI* circuit = manager->GetCircuit();
-	circuit->GetMilitaryManager()->FillFrontPos(leader, urgentPositions);
+	circuit->GetMilitaryManager()->FillFrontPos(leader, urgentPositions, attackPower);
 	if (urgentPositions.empty()) {
 		FallbackBasePos();
 		return;

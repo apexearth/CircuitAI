@@ -25,7 +25,9 @@
 #include "terrain/path/QueryCostMap.h"
 #include "terrain/TerrainData.h"
 #include "task/PlayerTask.h"
+#include "task/IdleTask.h"
 #include "task/fighter/FighterTask.h"
+#include "task/fighter/DefendTask.h"
 #include "task/fighter/SquadTask.h"
 #include "task/static/ReclaimTask.h"
 #include "unit/CircuitUnit.h"
@@ -274,7 +276,16 @@ CCircuitAI::~CCircuitAI()
 
 int CCircuitAI::HandleEvent(int topic, const void* data)
 {
-	return (this->*eventHandler)(topic, data);
+	if (topic != EVENT_INIT) {
+		LearnedArmyEvent(topic, data);
+		SquadNetEvent(topic, data);
+	}
+	const int ret = (this->*eventHandler)(topic, data);
+	if ((topic == EVENT_INIT) && (ret == 0)) {
+		LearnedArmyInit(static_cast<const struct SInitEvent*>(data)->callback);
+		SquadNetInit(static_cast<const struct SInitEvent*>(data)->callback);
+	}
+	return ret;
 }
 
 void CCircuitAI::NotifyGameEnd()
@@ -823,6 +834,13 @@ int CCircuitAI::Init(int skirmishAIId, const struct SSkirmishAICallback* sAICall
 	energyManager = allyTeam->GetEnergyManager();
 	pathfinder = allyTeam->GetPathfinder();
 
+	{
+		const char* ownStart = sAICallback->SkirmishAI_OptionValues_getValueByKey(skirmishAIId, "own_start");
+		if ((ownStart != nullptr) && (std::atoi(ownStart) > 0) && setupManager->HasStartBoxes()
+				&& setupManager->CanChooseStartPos() && metalManager->HasMetalSpots()) {
+			setupManager->PickOwnStart();
+		}
+	}
 	// FIXME: CanChooseStartPos = false, finish start factory and position selection
 //	if (setupManager->HasStartBoxes() && setupManager->CanChooseStartPos()) {
 //		const CSetupManager::StartPosType spt = metalManager->HasMetalSpots() ?
@@ -1100,6 +1118,7 @@ int CCircuitAI::Update(int frame)
 	if (isArmyNet) {
 		ArmyNetUpdate(frame);
 	}
+	LearnedArmyHold(frame);
 
 	for (const CEnemyUnit* data : allyTeam->GetDyingEnemies()) {
 		CEnemyInfo* enemy = GetEnemyInfo(data->GetId());
@@ -1227,15 +1246,15 @@ int CCircuitAI::Update(int frame)
 	perfFrameMaxUs = std::max(perfFrameMaxUs, perfUs);
 	FlushLog();
 	if (perfUs > 30000) {  // name any spike instantly: aligns (or not) with watched hitches
-		LOG("apex: perf SPIKE frame=%d ms=%.1f", frame, perfUs / 1000.f);
+		LOG("apex: perf SPIKE frame=%d ms=%.1f t=%i", frame, perfUs / 1000.f, teamId);
 	}
 	++perfFrameCalls;
 	if (frame >= perfFrameNextLog) {
 		perfFrameNextLog = frame + 1800;   // one game-minute at 30 fps
-		LOG("apex: perf AiFrame calls=%u totalMs=%.1f avgUs=%.0f maxMs=%.1f",
+		LOG("apex: perf AiFrame calls=%u totalMs=%.1f avgUs=%.0f maxMs=%.1f t=%i",
 				perfFrameCalls, perfFrameUs / 1000.f,
 				(perfFrameCalls > 0) ? float(perfFrameUs) / float(perfFrameCalls) : 0.f,
-				perfFrameMaxUs / 1000.f);
+				perfFrameMaxUs / 1000.f, teamId);
 		const uint64_t perfAccounted = perfAllyUs + perfJobsUs + perfActUs + perfScrUs;
 		LOG("apex: perf split allyMs=%.1f jobsMs=%.1f actMs=%.1f scrMs=%.1f otherMs=%.1f"
 				" evtMs=%.1f/%u",
@@ -1741,8 +1760,34 @@ int CCircuitAI::UnitFinished(CCircuitUnit* unit)
 	return 0;  // signaling: OK
 }
 
+#if CIRCUIT_TASK_REGISTRY
+// Every unit event passes here before any module. A task pointer that is not the live task the unit holds (the 12-22
+// and 12-24 segfaults) is forgotten, never Released, and the unit re-homed to its manager's idle task.
+static void RehomeStaleTask(CCircuitAI* circuit, CCircuitUnit* unit, const char* at)
+{
+	IUnitTask* task = unit->GetTask();
+	ITaskModule* mgr = unit->GetManager();
+	if ((task == nullptr) || (mgr == nullptr) || unit->IsTaskOwned()) {
+		return;
+	}
+	const IUnitTask::SLiveness live = IUnitTask::Probe(task);
+	static int hits = 0;
+	const int n = ++hits;
+	if ((n <= 20) || (n % 100 == 0)) {
+		circuit->LOG("apex STALETASK: at=ai-%s why=%s unit=%s id=%i task=%p lastType=%s known=%i hits=%i",
+				at, live.live ? "recycled" : "freed", unit->GetCircuitDef()->GetDef()->GetName(), unit->GetId(),
+				(const void*)task, IUnitTask::TypeName(live.type), int(live.known), n);
+	}
+	unit->ForgetTask();
+	mgr->GetIdleTask()->AssignTo(unit);
+}
+#else
+static void RehomeStaleTask(CCircuitAI*, CCircuitUnit*, const char*) {}
+#endif
+
 int CCircuitAI::UnitIdle(CCircuitUnit* unit)
 {
+	RehomeStaleTask(this, unit, "idle");
 	if (unit->IsStuck()) {
 		return 0;  // signaling: OK
 	}
@@ -1756,6 +1801,7 @@ int CCircuitAI::UnitIdle(CCircuitUnit* unit)
 
 int CCircuitAI::UnitMoveFailed(CCircuitUnit* unit)
 {
+	RehomeStaleTask(this, unit, "movefailed");
 	if (unit->IsStuck()) {
 		return 0;  // signaling: OK
 	}
@@ -1797,6 +1843,7 @@ int CCircuitAI::UnitMoveFailed(CCircuitUnit* unit)
 
 int CCircuitAI::UnitDamaged(CCircuitUnit* unit, ICoreUnit::Id attackerId, int weaponId, AIFloat3 dir)
 {
+	RehomeStaleTask(this, unit, "damaged");
 	unit->SetDamagedFrame(lastFrame);
 	unit->SetDamagedWeapon(weaponId);
 	unit->SetDamagedDir(dir);  // points toward the shooter (see CreateFakeEnemy)
@@ -1827,11 +1874,14 @@ int CCircuitAI::UnitDamaged(CCircuitUnit* unit, ICoreUnit::Id attackerId, int we
 
 int CCircuitAI::UnitDestroyed(CCircuitUnit* unit, CEnemyInfo* attacker)
 {
+	RehomeStaleTask(this, unit, "destroyed");
 	// insert().second: this is called repeatedly for a unit already dead
 	// (measured: one nano's id logged 2,350 times over three minutes, pos
 	// (1,1)) -- the set existed but nothing checked it. First call only.
 	const bool firstDeath = destroyed.insert(unit->GetId()).second;
-	if (firstDeath) {
+	if (firstDeath && isGiving) {
+		script->UnitGivenAway(unit);
+	} else if (firstDeath) {
 		NoteTrade(false, unit->GetCircuitDef());
 		RecordFold(unit, true, (attacker != nullptr) ? attacker->GetCircuitDef() : nullptr);
 		// Feeds the attack hotspot: where we are losing things is the best
@@ -1871,6 +1921,7 @@ int CCircuitAI::UnitGiven(ICoreUnit::Id unitId, int oldTeamId, int newTeamId)
 		return 0;  // signaling: OK
 	}
 
+	destroyed.erase(unitId);  // given away once and back: when it dies, that is its death
 	CCircuitUnit* unit = GetOrRegTeamUnit(unitId);
 	if (unit == nullptr) {
 		return ERROR_UNIT_GIVEN;
@@ -1912,6 +1963,7 @@ int CCircuitAI::UnitCaptured(ICoreUnit::Id unitId, int oldTeamId, int newTeamId)
 	if (unit == nullptr) {
 		return ERROR_UNIT_CAPTURED;
 	}
+	RehomeStaleTask(this, unit, "captured");
 
 	for (auto& module : modules) {
 		module->UnitCaptured(unit, oldTeamId, newTeamId);
@@ -4534,23 +4586,28 @@ void CCircuitAI::SendResources(float metal, float energy, int toTeamId)
 {
 	// Crashed at frame 1 when called before the economy interface was ready, or
 	// with a team id the engine had not resolved yet. Validate everything.
-	if ((toTeamId < 0) || (toTeamId == teamId)
-		|| (economy == nullptr) || (metalRes == nullptr) || (energyRes == nullptr))
-	{
+	// The handles come from the economy manager: CCircuitAI::metalRes and energyRes
+	// are only set by NotifyResign(), so every gift of a living bot was dropped here.
+	if ((toTeamId < 0) || (toTeamId == teamId) || (economy == nullptr) || (economyManager == nullptr)) {
+		return;
+	}
+	springai::Resource* resM = economyManager->GetMetalRes();
+	springai::Resource* resE = economyManager->GetEnergyRes();
+	if ((resM == nullptr) || (resE == nullptr)) {
 		return;
 	}
 	// Never send more than is actually held, or the command is a no-op that
 	// still costs a callback.
 	if (metal > 0.f) {
-		const float have = economy->GetCurrent(metalRes);
+		const float have = economy->GetCurrent(resM);
 		if (have > 0.f) {
-			economy->SendResource(metalRes, std::min(metal, have), toTeamId);
+			economy->SendResource(resM, std::min(metal, have), toTeamId);
 		}
 	}
 	if (energy > 0.f) {
-		const float have = economy->GetCurrent(energyRes);
+		const float have = economy->GetCurrent(resE);
 		if (have > 0.f) {
-			economy->SendResource(energyRes, std::min(energy, have), toTeamId);
+			economy->SendResource(resE, std::min(energy, have), toTeamId);
 		}
 	}
 }
@@ -4563,7 +4620,9 @@ void CCircuitAI::GiveUnits(std::vector<CCircuitUnit*>&& units, int newTeamId)
 	for (CCircuitUnit* unit : units) {
 		migrants.push_back(unit->GetUnit());
 		// Units only marked for deletion, should be safe
+		isGiving = true;
 		UnitDestroyed(unit, nullptr);
+		isGiving = false;
 		UnregisterTeamUnit(unit);
 	}
 	economy->SendUnits(migrants, newTeamId);
@@ -4828,6 +4887,21 @@ std::string CCircuitAI::InitOptions()
 		armyNetMoveMode = (v == "reach") ? 1 : (v == "all") ? 2 : std::max(0, std::min(2, std::atoi(value)));
 	}
 
+	value = options->GetValueByKey("learned_army");
+	if (value != nullptr) {
+		isLearnedArmy = StringToBool(value);
+	}
+
+	value = options->GetValueByKey("learned_boost");
+	if (value != nullptr) {
+		learnedBoost = std::max(0.f, std::min(5.f, (float)std::atof(value) / 100.f));
+	}
+
+	value = options->GetValueByKey("learned_build");
+	if (value != nullptr) {
+		learnedBuild = std::max(0, std::atoi(value));
+	}
+
 	value = options->GetValueByKey("armynet");
 	if (value != nullptr) {
 		const std::string v(value);
@@ -5014,3 +5088,7 @@ void CCircuitAI::PrepareAreaUpdate()
 
 // apex: the army model bridge (AI option "armynet")
 #include "ArmyNetBridge.inc"
+// apex: the learned army (AI option "learned_army")
+#include "LearnedArmy.inc"
+// apex: lanes (AI options squad_lane, squad_lend, squad_push; BAR Learned's squad trial, 12-28)
+#include "SquadNet.inc"

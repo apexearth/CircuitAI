@@ -87,29 +87,29 @@ CMilitaryManager::~CMilitaryManager()
 
 #if CIRCUIT_TASK_REGISTRY
 namespace {
-// True when `task` is not a live object, in which case the caller must avoid
-// EVERY dereference of it -- the vtable fetch is the fault. Nothing here reads
-// *task: the names come from what the registry recorded while it was alive.
+// True when `task` is not the live task the unit holds (freed, or a recycled address), in which case the caller must
+// avoid EVERY dereference of it -- the vtable fetch is the fault. The names come from what the registry recorded.
 bool IsTaskStale(CCircuitAI* circuit, CCircuitUnit* unit, const IUnitTask* task,
 		const char* at)
 {
-	const IUnitTask::SLiveness live = IUnitTask::Probe(task);
-	if (live.live) {
+	if ((task == unit->GetTask()) && unit->IsTaskOwned()) {
 		return false;
 	}
+	const IUnitTask::SLiveness live = IUnitTask::Probe(task);
 	static int staleHits = 0;  // AI event path is single-threaded
 	const int n = ++staleHits;
 	if ((n <= 20) || (n % 100 == 0)) {
 		const int frame = circuit->GetLastFrame();
-		circuit->LOG("apex STALETASK: at=%s unit=%s id=%i taskFrame=%i frame=%i"
+		circuit->LOG("apex STALETASK: at=%s why=%s unit=%s id=%i taskFrame=%i frame=%i"
 				" age=%i task=%p lastType=%s/%s known=%i hits=%i",
-				at, unit->GetCircuitDef()->GetDef()->GetName(), unit->GetId(),
+				at, live.live ? "recycled" : "freed", unit->GetCircuitDef()->GetDef()->GetName(), unit->GetId(),
 				unit->GetTaskFrame(), frame, frame - unit->GetTaskFrame(),
 				(const void*)task, IUnitTask::TypeName(live.type),
 				(live.type == IUnitTask::Type::FIGHTER)
 						? IFighterTask::FightTypeName(live.sub) : "-",
 				int(live.known), n);
 	}
+	unit->ForgetTask();
 	return true;
 }
 } // namespace
@@ -162,7 +162,8 @@ void CMilitaryManager::InitHandlers()
 			IUnitTask* task = unit->GetTask();
 #if CIRCUIT_TASK_REGISTRY
 			if (IsTaskStale(this->circuit, unit, task, "idle")) {
-				return;  // survive and keep logging, instead of faulting on the vtable
+				idleTask->AssignTo(unit);
+				return;
 			}
 #endif
 			task->OnUnitIdle(unit);
@@ -172,7 +173,8 @@ void CMilitaryManager::InitHandlers()
 		IUnitTask* task = unit->GetTask();
 #if CIRCUIT_TASK_REGISTRY
 		if (IsTaskStale(this->circuit, unit, task, "damaged")) {
-			return;  // nothing to unwind here; the handler only forwards
+			idleTask->AssignTo(unit);
+			return;
 		}
 #endif
 		task->OnUnitDamaged(unit, attacker);
@@ -193,6 +195,7 @@ void CMilitaryManager::InitHandlers()
 				stockpilers.erase(unit);
 			}
 			UnitRemoved(unit, UseAs::COMBAT);
+			nilTask->AssignTo(unit);
 			return;
 		}
 #endif
@@ -1660,7 +1663,7 @@ bool CMilitaryManager::ShellPointNear(const AIFloat3& from, AIFloat3& outPos) co
 	return best < std::numeric_limits<float>::max();
 }
 
-void CMilitaryManager::FillFrontPos(CCircuitUnit* unit, F3Vec& outPositions)
+void CMilitaryManager::FillFrontPos(CCircuitUnit* unit, F3Vec& outPositions, float power)
 {
 	outPositions.clear();
 
@@ -1694,25 +1697,79 @@ void CMilitaryManager::FillFrontPos(CCircuitUnit* unit, F3Vec& outPositions)
 
 	outPositions.clear();
 
+	// trial (squad_gather): where the network would have the army
+	AIFloat3 gather;
+	if (stock && (area != nullptr) && circuit->SquadNetGather(gather) && terrainMgr->CanMoveToPos(area, gather)) {
+		outPositions.push_back(gather);
+		return;
+	}
+
 	CInfluenceMap* inflMap = circuit->GetInflMap();
 	CMetalManager* metalMgr = circuit->GetMetalManager();
 	const CMetalData::Clusters& clusters = metalMgr->GetClusters();
 
-	CMetalData::PointPredicate predicate = [inflMap, metalMgr, terrainMgr, area, clusters](const int index) {
-		return ((inflMap->GetInfluenceAt(clusters[index].position) > -INFL_EPS)
+	// apex: A WAITING POINT COSTS THE FIRE THAT REACHES IT. The pool waits where it can beat what shoots at it, by the
+	// same power-against-threat comparison its targets pass; nearest to the lane alone stood it 250 elmos from their
+	// forward towers, and each unit that arrived died there alone (Comet 4v4 12-24: 4,800 metal by minute 10).
+	CThreatMap* threatMap = circuit->GetThreatMap();
+	const CDefenceData* defData = defence;
+	const CDefenceData::DefPoints& points = defence->GetDefPoints();
+	int outgunned = 0;
+	float worst = 0.f;
+	CMetalData::PointPredicate predicate = [inflMap, metalMgr, terrainMgr, area, clusters, threatMap, defData, &points,
+			power, &outgunned, &worst](const int index) {
+		if (!((inflMap->GetInfluenceAt(clusters[index].position) > -INFL_EPS)
 			&& (metalMgr->IsClusterQueued(index) || metalMgr->IsClusterFinished(index))
-			&& terrainMgr->CanMoveToPos(area, clusters[index].position));
+			&& terrainMgr->CanMoveToPos(area, clusters[index].position)))
+		{
+			return false;
+		}
+		if (power < 0.f) {
+			return true;
+		}
+		for (int idx : defData->GetDefIndices(index)) {
+			const float thr = threatMap->GetThreatAt(points[idx].position);
+			if (thr >= power) {
+				++outgunned;
+				worst = std::max(worst, thr);
+				return false;
+			}
+		}
+		return true;
 	};
 
 	CSetupManager* setupMgr = circuit->GetSetupManager();
+	// apex: THE SEAT'S OWN POST IS A WAITING POINT. A cluster counts only when every spot in it is this seat's; four
+	// seats share clusters, so 69 of 69 searches found none and each pool waited at the base point (Comet 4v4 12-28).
+	if (stock && circuit->HasFrontPos() && (circuit->GetTunable("apex_post_wait", 1.f) > 0.f)) {
+		const AIFloat3& post = circuit->GetFrontPos();
+		const float thr = threatMap->GetThreatAt(post);
+		const bool ok = terrainMgr->CanMoveToPos(area, post) && ((power < 0.f) || (thr < power));
+		if ((power >= 0.f) && (circuit->GetLastFrame() >= waitLogAt)) {
+			waitLogAt = circuit->GetLastFrame() + FRAMES_PER_SEC * 20;
+			circuit->LOG("apex: wait-post t=%i power=%.1f post=%.0f,%.0f thr=%.1f ok=%i",
+					circuit->GetTeamId(), power, post.x, post.z, thr, ok ? 1 : 0);
+		}
+		if (ok) {
+			outPositions.push_back(post);
+			return;
+		}
+	}
 	int index = metalMgr->FindNearestCluster(setupMgr->GetLanePos(), predicate);
 
 	if (index >= 0) {
-		const CDefenceData::DefPoints& points = defence->GetDefPoints();
 		const CDefenceData::DefIndices& indices = defence->GetDefIndices(index);
 		for (int idx : indices) {
 			outPositions.push_back(points[idx].position);
 		}
+	}
+	if ((power >= 0.f) && (circuit->GetLastFrame() >= waitLogAt)) {
+		waitLogAt = circuit->GetLastFrame() + FRAMES_PER_SEC * 20;
+		const AIFloat3& lane = setupMgr->GetLanePos();
+		const AIFloat3 at = (index >= 0) ? clusters[index].position : AIFloat3(-1.f, 0.f, -1.f);
+		circuit->LOG("apex: wait-point t=%i power=%.1f lane=%.0f,%.0f at=%.0f,%.0f d=%.0f outgunned=%i worst=%.1f",
+				circuit->GetTeamId(), power, lane.x, lane.z, at.x, at.z,
+				(index >= 0) ? at.distance2D(lane) : -1.f, outgunned, worst);
 	}
 }
 

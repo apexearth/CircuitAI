@@ -623,6 +623,13 @@ static void CCircuitUnit_SetMoveState(CCircuitUnit* unit, int state)
 	}
 }
 
+// The script reads a unit's task through here, not the raw field: a stale pointer (CCircuitUnit::IsTaskOwned) reads
+// as null instead of handing the script a freed or recycled task.
+static IUnitTask* CCircuitUnit_GetTask(CCircuitUnit* unit)
+{
+	return unit->IsTaskOwned() ? unit->GetTask() : nullptr;
+}
+
 static void CCircuitUnit_SelfDestruct(CCircuitUnit* unit, bool state)
 {
 	if (!StockDropUnit(unit, "selfd")) {
@@ -1001,6 +1008,26 @@ static bool CCircuitAI_IsZoneAlly(CCircuitAI* circuit, const AIFloat3& pos)
 
 // apex: CBMexTask::Reevaluate's whole test -- an ally's zone, or another team's extractor (frames too)
 // within extraction range -- so the script stops offering a spot the task would close on assignment.
+static void CCircuitAI_LearnedBuildAsk(CCircuitAI* circuit, CCircuitUnit* unit, CCircuitDef* def)
+{
+	circuit->LearnedBuildAsk(unit, def);
+}
+
+static float CCircuitAI_LearnedBuildBoost(CCircuitAI* circuit, CCircuitUnit* unit, CCircuitDef* def)
+{
+	return circuit->LearnedBuildBoost(unit, def);
+}
+
+static int CCircuitAI_LearnedBuildMode(CCircuitAI* circuit)
+{
+	return circuit->LearnedBuildMode();
+}
+
+static float CCircuitAI_LearnedBuildMax(CCircuitAI* circuit)
+{
+	return circuit->LearnedBuildMax();
+}
+
 static bool CCircuitAI_MexAllyBlocked(CCircuitAI* circuit, CCircuitDef* def, const AIFloat3& pos)
 {
 	if ((def == nullptr) || !circuit->IsAllyAware()) {
@@ -1137,6 +1164,28 @@ static int CCircuitAI_CountEnemyDefNear(CCircuitAI* circuit, int defId,
 		}
 	}
 	return n;
+}
+
+// apex: what the enemy buildings we know of deal a second to one armour class at a point: every standing gun
+// whose surface reach covers it. The enemy groups the script reads hold mobile units only.
+static float CCircuitAI_GetEnemyStaticDpsAt(CCircuitAI* circuit, const AIFloat3& pos, int armor)
+{
+	float dps = 0.f;
+	for (const auto& kv : circuit->GetEnemyInfos()) {
+		CEnemyInfo* e = kv.second;
+		if ((e == nullptr) || e->IsHidden()) {
+			continue;
+		}
+		CCircuitDef* edef = e->GetCircuitDef();
+		if ((edef == nullptr) || edef->IsMobile()) {
+			continue;
+		}
+		const float reach = edef->GetAutoRange(CCircuitDef::RangeType::LAND);
+		if ((reach > 0.f) && (e->GetPos().SqDistance2D(pos) < reach * reach)) {
+			dps += edef->GetDpsVs(armor);
+		}
+	}
+	return dps;
 }
 
 // apex: the enemy cluster model, read-only. Index bounds-checked because the
@@ -1764,6 +1813,11 @@ static AIFloat3 CSetupManager_GetLanePos(CSetupManager* mgr)
 static AIFloat3 CSetupManager_GetEnemyBoxCentre(CSetupManager* mgr)
 {
 	return mgr->GetEnemyBoxCentre();
+}
+
+static void CSetupManager_SetFoeBase(CSetupManager* mgr, const AIFloat3& p)
+{
+	mgr->SetFoeBase(p);
 }
 
 // Where the army HOLDS. CMilitaryManager::FillFrontPos picks the metal cluster
@@ -2902,6 +2956,42 @@ static bool CCircuitUnit_CmdAttackEnemy(CCircuitUnit* unit, int id)
 	return true;
 }
 
+// apex-patch (local) 202: keep a unit's guns on one enemy while it keeps walking (CMD_UNIT_SET_TARGET through CmdSetTarget).
+// False for a dead or foreign unit, an enemy we do not know, a unit under stock control, or an enemy beyond the unit's longest range.
+// A negative id cancels the unit's set target instead (CMD_UNIT_CANCEL_TARGET with no params: unit_target_on_the_move.lua
+// processCommand, nParams == 0 -> removeUnit -> setTargetPassive; it does not touch the move queue; the id is customcommands.lua
+// UNIT_CANCEL_TARGET = 34924; CircuitAI.cpp uses the same call for hands-off units). Guarded like CmdMoveTo above: a springai
+// exception for a unit that just died must not escape into the script.
+static bool CCircuitUnit_CmdAimAt(CCircuitUnit* unit, int id)
+{
+	if ((unit == nullptr) || unit->IsDead() || (unit->GetManager() == nullptr) || StockDropUnit(unit, "aimat")) {
+		return false;
+	}
+	CCircuitAI* circuit = unit->GetManager()->GetCircuit();
+	try {
+		if (id < 0) {
+			unit->GetUnit()->ExecuteCustomCommand(CMD_UNIT_CANCEL_TARGET, {});
+			unit->SetTgtHeldId(-1);
+			circuit->TgtHoldDel(unit);
+			return true;
+		}
+		CEnemyInfo* e = circuit->GetEnemyInfo(id);
+		if (e == nullptr) {
+			return false;
+		}
+		const CCircuitDef* cdef = unit->GetCircuitDef();
+		if ((cdef != nullptr) && (cdef->GetMaxRange() > 0.f)
+			&& (e->GetPos().SqDistance2D(unit->GetPos(circuit->GetLastFrame())) > SQUARE(cdef->GetMaxRange())))
+		{
+			return false;
+		}
+		unit->CmdSetTarget(e);
+		return true;
+	} catch (const std::exception&) {
+		return false;
+	}
+}
+
 // apex: a committed air raid found nothing it would take at its goal (CRaidTask::IsGoalRefused)
 static bool IUnitTask_IsRaidRefused(IUnitTask* task)
 {
@@ -3395,10 +3485,15 @@ CInitScript::CInitScript(CScriptManager* scr, CCircuitAI* ai)
 	r = engine->RegisterObjectMethod("CCircuitAI", "AIFloat3 SnapBuildPos(CCircuitDef@, const AIFloat3& in) const", asFUNCTION(CCircuitAI_SnapBuildPos), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "int GetEnemyTeamSize() const", asMETHOD(CCircuitAI, GetEnemyTeamSize), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "int CountEnemyDefNear(int, const AIFloat3& in, float)", asFUNCTION(CCircuitAI_CountEnemyDefNear), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitAI", "float GetEnemyStaticDpsAt(const AIFloat3& in, int)", asFUNCTION(CCircuitAI_GetEnemyStaticDpsAt), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "bool CanDefReach(CCircuitDef@, const AIFloat3& in, const AIFloat3& in)", asFUNCTION(CCircuitAI_CanDefReach), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "float DefMapCoverage(CCircuitDef@)", asFUNCTION(CCircuitAI_DefMapCoverage), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "bool CanDefReachAt(CCircuitDef@, const AIFloat3& in, const AIFloat3& in, float)", asFUNCTION(CCircuitAI_CanDefReachAt), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "bool IsZoneAlly(const AIFloat3& in)", asFUNCTION(CCircuitAI_IsZoneAlly), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitAI", "void LearnedBuildAsk(CCircuitUnit@, CCircuitDef@)", asFUNCTION(CCircuitAI_LearnedBuildAsk), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitAI", "float LearnedBuildBoost(CCircuitUnit@, CCircuitDef@)", asFUNCTION(CCircuitAI_LearnedBuildBoost), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitAI", "int LearnedBuildMode()", asFUNCTION(CCircuitAI_LearnedBuildMode), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitAI", "float LearnedBuildMax()", asFUNCTION(CCircuitAI_LearnedBuildMax), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "bool MexAllyBlocked(CCircuitDef@, const AIFloat3& in)", asFUNCTION(CCircuitAI_MexAllyBlocked), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "bool SensorRedundantAt(CCircuitDef@, const AIFloat3& in)", asFUNCTION(CCircuitAI_SensorRedundantAt), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitAI", "bool BuildSiteSafe(CCircuitUnit@, const AIFloat3& in)", asFUNCTION(CCircuitAI_BuildSiteSafe), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
@@ -3682,6 +3777,7 @@ CInitScript::CInitScript(CScriptManager* scr, CCircuitAI* ai)
 	r = engine->RegisterObjectMethod("CCircuitUnit", "bool HotRoadTo(const AIFloat3& in)", asFUNCTION(CCircuitUnit_HotRoadToTeam), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitUnit", "void SetScriptFree(bool)", asFUNCTION(CCircuitUnit_SetScriptFree), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitUnit", "bool CmdAttackEnemy(int)", asFUNCTION(CCircuitUnit_CmdAttackEnemy), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitUnit", "bool CmdAimAt(int)", asFUNCTION(CCircuitUnit_CmdAimAt), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "bool IsRezAble() const", asMETHOD(CCircuitDef, IsRezAble), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "float GetStoreM() const", asMETHOD(CCircuitDef, GetStoreM), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitDef", "float GetStoreE() const", asMETHOD(CCircuitDef, GetStoreE), asCALL_THISCALL); ASSERT(r >= 0);
@@ -3795,7 +3891,7 @@ CInitScript::CInitScript(CScriptManager* scr, CCircuitAI* ai)
 	r = engine->RegisterObjectMethod("CCircuitUnit", "float GetHealthPercent()", asMETHOD(CCircuitUnit, GetHealthPercent), asCALL_THISCALL); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitUnit", "void SetMoveState(int)", asFUNCTION(CCircuitUnit_SetMoveState), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitUnit", "void SelfDestruct(bool)", asFUNCTION(CCircuitUnit_SelfDestruct), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
-	r = engine->RegisterObjectProperty("CCircuitUnit", "IUnitTask@ const task", asOFFSET(CCircuitUnit, task)); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CCircuitUnit", "IUnitTask@+ get_task() const property", asFUNCTION(CCircuitUnit_GetTask), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	// RulesParams accessor on Unit
 	r = engine->RegisterObjectMethod("CCircuitUnit", "float GetRulesParam(const string& in, float) const", asFUNCTION(CCircuitUnit_GetRulesParamFloat), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CCircuitUnit", "string GetRulesParam(const string& in, const string& in) const", asFUNCTION(CCircuitUnit_GetRulesParamString), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
@@ -3810,6 +3906,7 @@ CInitScript::CInitScript(CScriptManager* scr, CCircuitAI* ai)
 	r = engine->RegisterObjectMethod("CSetupManager", "void SetLanePos(const AIFloat3& in)", asFUNCTION(CSetupManager_SetLanePos), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CSetupManager", "AIFloat3 GetLanePos() const", asFUNCTION(CSetupManager_GetLanePos), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 	r = engine->RegisterObjectMethod("CSetupManager", "AIFloat3 GetEnemyBoxCentre() const", asFUNCTION(CSetupManager_GetEnemyBoxCentre), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
+	r = engine->RegisterObjectMethod("CSetupManager", "void SetFoeBase(const AIFloat3& in)", asFUNCTION(CSetupManager_SetFoeBase), asCALL_CDECL_OBJFIRST); ASSERT(r >= 0);
 }
 
 CInitScript::~CInitScript()
@@ -4005,6 +4102,7 @@ bool CInitScript::Init()
 	mainInfo.unitFinished = script->GetFunc(mod, "void AiUnitFinished(CCircuitUnit@)");
 	mainInfo.unitGiven = script->GetFunc(mod, "void AiUnitGiven(CCircuitUnit@)");
 	mainInfo.unitDestroyed = script->GetFunc(mod, "void AiUnitDestroyed(CCircuitUnit@)");
+	mainInfo.unitGivenAway = script->GetFunc(mod, "void AiUnitGivenAway(CCircuitUnit@)");
 	mainInfo.unitDestroyedBy = script->GetFunc(mod, "void AiUnitDestroyedBy(CCircuitUnit@, CCircuitDef@)");
 	mainInfo.enemyDestroyed = script->GetFunc(mod, "void AiEnemyDestroyed(CCircuitDef@, const AIFloat3& in, bool)");
 	asIScriptFunction* main = script->GetFunc(mod, "void AiMain()");
@@ -4102,6 +4200,18 @@ void CInitScript::UnitDestroyed(CCircuitUnit* unit)
 		return;
 	}
 	asIScriptContext* ctx = script->PrepareContext(mainInfo.unitDestroyed);
+	ctx->SetArgObject(0, unit);
+	script->Exec(ctx);
+	script->ReturnContext(ctx);
+}
+
+void CInitScript::UnitGivenAway(CCircuitUnit* unit)
+{
+	if (mainInfo.unitGivenAway == nullptr) {
+		UnitDestroyed(unit);
+		return;
+	}
+	asIScriptContext* ctx = script->PrepareContext(mainInfo.unitGivenAway);
 	ctx->SetArgObject(0, unit);
 	script->Exec(ctx);
 	script->ReturnContext(ctx);
