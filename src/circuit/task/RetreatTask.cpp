@@ -87,9 +87,26 @@ void CRetreatTask::ClearRelease()
 	IUnitTask::ClearRelease();
 }
 
+void CRetreatTask::WalkStat(CCircuitAI* circuit, int what, float metal)
+{
+	struct S { int n[4] = {0, 0, 0, 0}; float m[4] = {0.f, 0.f, 0.f, 0.f}; int logAt = 0; };
+	static std::map<const CCircuitAI*, S> stats;
+	S& s = stats[circuit];
+	++s.n[what];
+	s.m[what] += metal;
+	if (circuit->GetLastFrame() >= s.logAt) {
+		s.logAt = circuit->GetLastFrame() + FRAMES_PER_SEC * 60;
+		circuit->LOG("apex: retreat-stat t=%i f=%i joined=%i/%.0f recovered=%i/%.0f died=%i/%.0f died3s=%i/%.0f", circuit->GetTeamId(),
+				circuit->GetLastFrame(), s.n[0], s.m[0], s.n[1], s.m[1], s.n[2], s.m[2], s.n[3], s.m[3]);
+	}
+}
+
 void CRetreatTask::AssignTo(CCircuitUnit* unit)
 {
 	IUnitTask::AssignTo(unit);
+	walkLog[unit].since = manager->GetCircuit()->GetLastFrame();
+	walkLog[unit].hp0 = unit->GetHealthPercent();
+	WalkStat(manager->GetCircuit(), 0, unit->GetCircuitDef()->GetCostM());
 
 	if (unit->HasDGun()) {
 		unit->PushDGunAct(new CDGunAction(unit, unit->GetDGunRange() * 0.9f));
@@ -154,6 +171,8 @@ void CRetreatTask::RemoveAssignee(CCircuitUnit* unit)
 {
 	healSpot.erase(unit);
 	retreatDest.erase(unit);
+	postState.erase(unit);
+	walkLog.erase(unit);
 	IUnitTask::RemoveAssignee(unit);
 	if (units.empty()) {
 		manager->DoneTask(this);
@@ -190,6 +209,10 @@ void CRetreatTask::Start(CCircuitUnit* unit)
 	}
 
 	const bool stock = circuit->IsStockCtl(unit);  // apex_stock_army: BARb's haven, no rally or heal post
+	const bool postOk = (postState.find(unit) == postState.end()) || (postState[unit] != 2);
+	if (postOk) {
+		postState[unit] = 0;
+	}
 	bool isNoEndPos = true;
 	if (repairer != nullptr) {
 		endPos = repairer->GetPos(frame);
@@ -222,7 +245,7 @@ void CRetreatTask::Start(CCircuitUnit* unit)
 		// The spot a unit chose is KEPT: the station moves with the front every 5 s, and re-aimed every other update a
 		// wounded unit walked a step, stopped, walked a step (his 10-24 watch). Re-chosen only when the kept spot stops
 		// being ours or nearer than the haven.
-		if (stock && (circuit->GetTunable("apex_stock_heal", 1.f) > 0.f)
+		if (stock && postOk && (circuit->GetTunable("apex_stock_heal", 1.f) > 0.f)
 			&& (utils::is_valid(circuit->GetHealPos()) || (healSpot.find(unit) != healSpot.end())))
 		{
 			const AIFloat3& here = unit->GetPos(frame);
@@ -251,6 +274,9 @@ void CRetreatTask::Start(CCircuitUnit* unit)
 				} else {
 					healSpot.erase(unit);
 				}
+			}
+			if (use) {
+				postState[unit] = 1;
 			}
 			struct Tally { int heal = 0, home = 0, logAt = 0; };
 			static std::map<const CCircuitAI*, Tally> tally;
@@ -301,7 +327,7 @@ void CRetreatTask::Start(CCircuitUnit* unit)
 			// rejected every candidate.
 			bool healPost = false;
 			const float behind = circuit->GetTunable("apex_retreat_behind", 600.f) * circuit->GetMilitaryManager()->GetRetreatMul();
-			if (behind > 0.f) {
+			if ((behind > 0.f) && postOk) {
 				const AIFloat3& front = circuit->GetFrontPos();
 				const AIFloat3& home = circuit->GetSetupManager()->GetBasePos();
 				if (utils::is_valid(front)) {
@@ -350,6 +376,9 @@ void CRetreatTask::Start(CCircuitUnit* unit)
 			// Retreats were the biggest source of unexplained movement on the map:
 			// every other mover pings its intent, so the wounded walk must too.
 			IntentPing(unit->GetPos(frame), healPost ? "RET heal" : "RET home");
+			if (healPost) {
+				postState[unit] = 1;
+			}
 			{
 				// apex: per AI, how many wounded went to the heal post vs home
 				struct Tally { int heal = 0, home = 0, logAt = 0; };
@@ -410,6 +439,7 @@ void CRetreatTask::Start(CCircuitUnit* unit)
 		endPos.y = circuit->GetMap()->GetElevationAt(endPos.x, endPos.z);
 	}
 	retreatDest[unit] = std::make_pair(endPos, range);
+	++walkLog[unit].starts;
 	std::shared_ptr<IPathQuery> query = pathfinder->CreatePathSingleQuery(
 			unit, circuit->GetThreatMap(),
 			startPos, endPos, range, nullptr,
@@ -790,6 +820,7 @@ void CRetreatTask::OnUnitIdle(CCircuitUnit* unit)
 
 void CRetreatTask::OnUnitDamaged(CCircuitUnit* unit, CEnemyInfo* attacker)
 {
+	++walkLog[unit].hits;
 	if (State::REGROUP != state) {
 		return;
 	}
@@ -812,11 +843,54 @@ void CRetreatTask::OnUnitDamaged(CCircuitUnit* unit, CEnemyInfo* attacker)
 		unit->GetTravelAct()->StateActivate();
 	}
 
+	// HIT WHILE STANDING AT A POST SHORT OF HOME: the post was taken as ground where the unit is repaired, and Start()
+	// chose it again every time, so the unit was re-sent to where it stood until it died (16 games 4v4 Comet, 12-29:
+	// 47% of the army metal lost on retreat died standing, median 1,400 from the map centre). It goes home instead.
+	{
+		CCircuitAI* circuit = manager->GetCircuit();
+		auto ps = postState.find(unit);
+		auto pd = retreatDest.find(unit);
+		if ((ps != postState.end()) && (ps->second == 1) && (pd != retreatDest.end())
+			&& (unit->GetPos(circuit->GetLastFrame()).SqDistance2D(pd->second.first) < SQUARE(pd->second.second + 300.f)))
+		{
+			ps->second = 2;
+			struct Hit { int n = 0, logAt = 0; };
+			static std::map<const CCircuitAI*, Hit> hits;
+			Hit& h = hits[circuit];
+			++h.n;
+			if (circuit->GetLastFrame() >= h.logAt) {
+				h.logAt = circuit->GetLastFrame() + FRAMES_PER_SEC * 60;
+				circuit->LOG("apex: retreat-post-hit t=%i n=%i", circuit->GetTeamId(), h.n);
+			}
+		}
+	}
+
 	Start(unit);
 }
 
 void CRetreatTask::OnUnitDestroyed(CCircuitUnit* unit, CEnemyInfo* attacker)
 {
+	{
+		CCircuitAI* circuit = manager->GetCircuit();
+		const int frame = circuit->GetLastFrame();
+		const AIFloat3 pos = unit->GetPos(frame);
+		const SWalkLog& wl = walkLog[unit];
+		auto rd = retreatDest.find(unit);
+		auto ps = postState.find(unit);
+		ITravelAction* ta = unit->GetTravelAct();
+		const int act = (ta == nullptr) ? -1 : (ta->IsFinished() ? 2 : (ta->IsActive() ? 1 : 0));
+		circuit->LOG("apex: retreat-death t=%i f=%i u=%i def=%s at=%.0f,%.0f onS=%i starts=%i paths=%i lane=%i hits=%i path=%i dest=%.0f post=%i act=%i state=%i stock=%i hp0=%.2f m=%.0f",
+				circuit->GetTeamId(), frame, unit->GetId(), unit->GetCircuitDef()->GetDef()->GetName(), pos.x, pos.z,
+				(frame - wl.since) / FRAMES_PER_SEC, wl.starts, wl.paths, wl.lane, wl.hits,
+				((ta != nullptr) && (ta->GetPath() != nullptr)) ? (int)ta->GetPath()->posPath.size() : -1,
+				(rd != retreatDest.end()) ? pos.distance2D(rd->second.first) : -1.f,
+				(ps != postState.end()) ? ps->second : -1, act, (int)state, circuit->IsStockCtl(unit) ? 1 : 0, wl.hp0,
+				unit->GetCircuitDef()->GetCostM());
+		WalkStat(circuit, 2, unit->GetCircuitDef()->GetCostM());
+		if (frame - wl.since <= FRAMES_PER_SEC * 3) {
+			WalkStat(circuit, 3, unit->GetCircuitDef()->GetCostM());
+		}
+	}
 	RemoveAssignee(unit);
 }
 
@@ -871,6 +945,7 @@ void CRetreatTask::Recovered(CCircuitUnit* unit)
 		unit->CmdSetFireState(unit->GetCircuitDef()->GetFireState());
 	)
 
+	WalkStat(manager->GetCircuit(), 1, unit->GetCircuitDef()->GetCostM());
 	RemoveAssignee(unit);
 }
 
@@ -889,7 +964,10 @@ void CRetreatTask::ApplyPath(const CQueryPathSingle* query)
 		pPath->PushPos(query->GetEndPos(), manager->GetCircuit()->GetPathfinder());
 	}
 	if (IsLaneRetreat(manager->GetCircuit(), unit)) {
+		++walkLog[unit].paths;
+		const int was = manager->GetCircuit()->laneRefused[3];
 		LaneRetreatPath(manager->GetCircuit(), unit, pPath, query->GetEndPos());
+		walkLog[unit].lane += manager->GetCircuit()->laneRefused[3] - was;
 	}
 	if (unit->GetTravelAct() != nullptr) {  // null after ClearAct: path unwanted
 		unit->GetTravelAct()->SetPath(pPath);

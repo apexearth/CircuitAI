@@ -137,11 +137,28 @@ void ISquadTask::StockAttack(const int frame, const bool isGround)
 bool ISquadTask::LaneLeash()
 {
 	CCircuitAI* circuit = manager->GetCircuit();
-	if ((leader == nullptr) || !IsLaneBound()) {
+	if (leader == nullptr) {
 		return false;
 	}
 	const int frame = circuit->GetLastFrame();
 	const AIFloat3& pos = leader->GetPos(frame);
+	// A SQUAD THAT REACHED THE END OF ITS LANE could only take what also stood past that line, so it waited there
+	// beside enemies a step back in the next lane (8v8 12-29: 44k of one seat at the far end, then home)
+	if (isLaneFreed) {
+		if (!circuit->IsLaneFree(pos) && circuit->IsOwnLane(pos, -100.f)) {
+			isLaneFreed = false;
+		}
+	} else if (IsLaneBound() && circuit->IsLaneFree(pos)) {
+		isLaneFreed = true;
+		float metal = 0.f;
+		for (CCircuitUnit* u : units) {
+			metal += u->GetCircuitDef()->GetCostM();
+		}
+		circuit->LOG("apex: lane-freed t=%i f=%i n=%i metal=%.0f at=%.0f,%.0f", circuit->GetTeamId(), frame, (int)units.size(), metal, pos.x, pos.z);
+	}
+	if (!IsLaneBound()) {
+		return false;
+	}
 	// out by more than a step before it turns, well in before it is free again
 	if (circuit->IsOwnLane(pos, (leashAt >= 0) ? -100.f : 50.f) || circuit->IsLaneFree(pos)) {
 		leashAt = -1;
@@ -172,6 +189,27 @@ bool ISquadTask::LaneLeash()
 void CAttackTask::StockUpdate()
 {
 	++updCount;
+	if ((leader != nullptr) && (manager->GetCircuit()->GetLastFrame() >= atkStateLogAt)) {
+		CCircuitAI* ai = manager->GetCircuit();
+		atkStateLogAt = ai->GetLastFrame() + FRAMES_PER_SEC * 20;
+		float metal = 0.f;
+		for (CCircuitUnit* u : units) {
+			metal += u->GetCircuitDef()->GetCostM();
+		}
+		const AIFloat3& lp = leader->GetPos(ai->GetLastFrame());
+		float with = 0.f;
+		for (IFighterTask* t : static_cast<CMilitaryManager*>(manager)->GetTasks(FightType::ATTACK)) {
+			ISquadTask* sq = static_cast<ISquadTask*>(t);
+			if ((sq->GetLeader() != nullptr) && (sq->GetLeader()->GetPos(ai->GetLastFrame()).SqDistance2D(lp) < SQUARE(1000.f))) {
+				with += t->GetAttackPower();
+			}
+		}
+		ai->LOG("apex: atk-state t=%i f=%i n=%i metal=%.0f pow=%.0f at=%.0f,%.0f state=%i target=%i to=%.0f,%.0f bound=%i freed=%i"
+				" press=%s groups=%i plane=%i ppow=%i preach=%i need=%.0f with=%.0f",
+				ai->GetTeamId(), ai->GetLastFrame(), (int)units.size(), metal, attackPower * powerMod, lp.x, lp.z, (int)state,
+				(GetTarget() != nullptr) ? 1 : 0, position.x, position.z, IsLaneBound() ? 1 : 0, isLaneFreed ? 1 : 0,
+				(GetTarget() != nullptr) ? "-" : pressWhy, pressReal, pressLane, pressPow, pressReach, pressNeed, with * powerMod);
+	}
 
 	if ((manager->GetCircuit()->squadHold > 0.f) && (updCount % 32 == 9) && (State::ENGAGE != state) && (leader != nullptr)
 		&& !leader->GetCircuitDef()->IsAbleToFly())
@@ -357,6 +395,8 @@ void CAttackTask::StockFindTarget()
 
 	SetTarget(nullptr);  // make adequate enemy->GetTasks().size()
 	const std::vector<CEnemyManager::SEnemyGroup>& groups = circuit->GetEnemyManager()->GetEnemyGroups();
+	int pickWeak = 0, pickLane = 0;
+	float pickWeakMax = 0.f;
 	for (unsigned i = 0; i < groups.size(); ++i) {
 		const CEnemyManager::SEnemyGroup& group = groups[i];
 		const bool isOverpowered = maxPower * 0.125f > group.influence;
@@ -372,6 +412,10 @@ void CAttackTask::StockFindTarget()
 				&& !UnlockPays(group.units, group.cost, maxPower, group.influence * scale))
 			|| !terrainMgr->CanMobileReachAt(area, group.pos, highestRange))
 		{
+			if (maxPower <= group.influence * scale) {
+				++pickWeak;
+				pickWeakMax = std::max(pickWeakMax, group.influence * scale);
+			}
 			continue;
 		}
 
@@ -418,8 +462,9 @@ void CAttackTask::StockFindTarget()
 				}
 			}
 
-			const float lane = cdef->IsAbleToFly() ? 1.f : circuit->SquadLaneFactor(ePos, false, &pos);  // aircraft know no lanes
+			const float lane = (cdef->IsAbleToFly() || isLaneFreed) ? 1.f : circuit->SquadLaneFactor(ePos, false, &pos);  // aircraft know no lanes
 			if (lane < 0.f) {
+				++pickLane;
 				continue;
 			}
 			if (nPlaces > 0) {
@@ -445,6 +490,13 @@ void CAttackTask::StockFindTarget()
 				hasGoodTarget |= !isOverpowered;
 			}
 		}
+	}
+
+	if (circuit->GetLastFrame() >= atkPickLogAt) {
+		atkPickLogAt = circuit->GetLastFrame() + FRAMES_PER_SEC * 20;
+		circuit->LOG("apex: atk-pick t=%i f=%i n=%i pow=%.0f at=%.0f,%.0f target=%i groups=%i weak=%i weakMax=%.0f lane=%i freed=%i",
+				circuit->GetTeamId(), circuit->GetLastFrame(), (int)units.size(), maxPower, pos.x, pos.z, (bestTarget != nullptr) ? 1 : 0,
+				(int)groups.size(), pickWeak, pickWeakMax, pickLane, isLaneFreed ? 1 : 0);
 	}
 
 	// trial: the network's places, likeliest first; the first where there is a fight this squad can take, or safe ground, is where it goes.
@@ -614,15 +666,28 @@ bool CAttackTask::StockPressPos(AIFloat3& out, const char*& why)
 	const std::vector<CEnemyManager::SEnemyGroup>& groups = circuit->GetEnemyManager()->GetEnemyGroups();
 	float best = std::numeric_limits<float>::max();
 	int real = 0;
+	pressLane = pressPow = pressReach = 0;
+	pressNeed = 0.f;
+	pressWhy = "front";
 	for (const CEnemyManager::SEnemyGroup& g : groups) {
 		if (g.units.empty()) {
 			continue;   // the manager's seed group at the map centre
 		}
 		++real;
+		pressReal = real;
 		if (IsLaneBound() && !circuit->IsLaneOpen(g.pos, pos)) {
+			++pressLane;
 			continue;  // another seat's
 		}
-		if ((maxPower <= g.influence) || !terrainMgr->CanMobileReachAt(area, g.pos, highestRange)) {
+		if (!terrainMgr->CanMobileReachAt(area, g.pos, highestRange)) {
+			++pressReach;
+			continue;
+		}
+		if (maxPower <= g.influence) {
+			++pressPow;
+			if ((pressNeed <= 0.f) || (g.influence < pressNeed)) {
+				pressNeed = g.influence;
+			}
 			continue;
 		}
 		const float d = pos.SqDistance2D(g.pos);
@@ -631,8 +696,10 @@ bool CAttackTask::StockPressPos(AIFloat3& out, const char*& why)
 			out = g.pos;
 		}
 	}
+	pressReal = real;
 	if (best < std::numeric_limits<float>::max()) {
 		why = "remembered";
+		pressWhy = why;
 		return true;
 	}
 	if (real > 0) {
@@ -674,6 +741,7 @@ bool CAttackTask::StockPressPos(AIFloat3& out, const char*& why)
 		return false;
 	}
 	out = guess;
+	pressWhy = why;
 	return true;
 }
 
