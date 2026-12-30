@@ -78,9 +78,13 @@ private:
 	std::map<ICoreUnit::Id, int> dropSeen;  // our bomber -> the reload frame of its last counted salvo
 	std::map<std::pair<ICoreUnit::Id, ICoreUnit::Id>, int> dropOn;  // (bomber, their unit) -> salvos on it
 	int nGone = 0;   // aims dropped because their entry was hidden (looked at and empty, dead or dying)
+	std::map<ICoreUnit::Id, int> flyOn;  // our bomber -> the reload frame it is flying on to, in place of an aim it cannot drop on
+	int nFlyOn = 0;
+	int flyOnLogAt = 0;
 
 	// Past the point where going home costs more AA than reaching the cell.
 	bool committed = false;
+	int commitMoveAt = -1;
 	bool spent = false;  // committed, and the cell has nothing left to bomb
 	springai::AIFloat3 commitPos;
 	float commitR = 0.f;

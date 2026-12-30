@@ -36,11 +36,114 @@
 #include "AISCommands.h"
 
 #include <cmath>
+#include <unordered_map>
 
 namespace circuit {
 
 using namespace springai;
 using namespace terrain;
+
+namespace {
+
+// their repair that reaches a point: build speed (health per second = speed * target health / target build time)
+// and the health standing in the units that give it
+struct SRepairGrid {
+	struct SRep { AIFloat3 pos; float reach; float speed; float hp; int id; };
+	std::unordered_map<int, std::vector<SRep>> cells;
+	float cell = 128.f;
+
+	static int Key(int cx, int cz) { return (cx + 1) * 8192 + (cz + 1); }
+
+	void Fill(CCircuitAI* circuit)
+	{
+		std::vector<SRep> all;
+		for (const auto& kv : circuit->GetEnemyInfos()) {
+			CEnemyInfo* e = kv.second;
+			const CCircuitDef* d = e->GetCircuitDef();
+			if ((d == nullptr) || !d->IsAbleToRepair() || !d->IsAbleToAssist() || (d->GetBuildSpeed() <= 0.f)
+				|| e->IsHidden() || e->IsBeingBuilt())
+			{
+				continue;
+			}
+			const float hp = (e->GetHealth() > 0.f) ? e->GetHealth() : d->GetHealth();
+			all.push_back({e->GetPos(), d->GetBuildDistance(), d->GetBuildSpeed(), std::max(hp, 1.f), (int)e->GetId()});
+			cell = std::max(cell, d->GetBuildDistance());
+		}
+		for (const SRep& r : all) {
+			cells[Key(int(r.pos.x / cell), int(r.pos.z / cell))].push_back(r);
+		}
+	}
+
+	void At(const AIFloat3& p, int selfId, float& speed, float& hp) const
+	{
+		speed = 0.f;
+		hp = 0.f;
+		if (cells.empty()) {
+			return;
+		}
+		const int cx = int(p.x / cell);
+		const int cz = int(p.z / cell);
+		for (int x = cx - 1; x <= cx + 1; ++x) {
+			for (int z = cz - 1; z <= cz + 1; ++z) {
+				const auto it = cells.find(Key(x, z));
+				if (it == cells.end()) {
+					continue;
+				}
+				for (const SRep& r : it->second) {
+					if ((r.id != selfId) && (p.SqDistance2D(r.pos) <= SQUARE(r.reach))) {
+						speed += r.speed;
+						hp += r.hp;
+					}
+				}
+			}
+		}
+	}
+};
+
+// our buildings: what an enemy with one in reach burns down, metal a second
+struct SBurnGrid {
+	struct SHouse { AIFloat3 pos; float metalPerHp; int armor; };
+	std::unordered_map<int, std::vector<SHouse>> cells;
+	static constexpr float CELL = 512.f;
+
+	void Fill(CCircuitAI* circuit, const int frame)
+	{
+		for (const auto& kv : circuit->GetTeamUnits()) {
+			CCircuitUnit* u = kv.second;
+			if ((u == nullptr) || u->IsDead() || u->GetCircuitDef()->IsMobile()) {
+				continue;
+			}
+			const CCircuitDef* d = u->GetCircuitDef();
+			const AIFloat3& p = u->GetPos(frame);
+			cells[SRepairGrid::Key(int(p.x / CELL), int(p.z / CELL))].push_back(
+					{p, d->GetCostM() / std::max(d->GetHealth(), 1.f), d->GetArmorType()});
+		}
+	}
+
+	float At(const AIFloat3& p, const CCircuitDef* ed) const
+	{
+		const float reach = ed->GetMaxRange() + 200.f;  // a building's own size, and its next step
+		const int n = int(reach / CELL) + 1;
+		const int cx = int(p.x / CELL), cz = int(p.z / CELL);
+		float best = 0.f;
+		for (int x = cx - n; x <= cx + n; ++x) {
+			for (int z = cz - n; z <= cz + n; ++z) {
+				const auto it = cells.find(SRepairGrid::Key(x, z));
+				if (it == cells.end()) {
+					continue;
+				}
+				for (const SHouse& h : it->second) {
+					if (p.SqDistance2D(h.pos) <= SQUARE(reach)) {
+						best = std::max(best, ed->GetDpsVs(h.armor) * h.metalPerHp);
+					}
+				}
+			}
+		}
+		return best;
+	}
+};
+
+}  // namespace
 
 bool IsLaneStanding(int aiId);  // SquadNet.inc: this seat's lane holds, so its pools do not leave in small parties
 
@@ -159,6 +262,15 @@ bool ISquadTask::LaneLeash()
 	if (!IsLaneBound()) {
 		return false;
 	}
+	// our side of the middle is lent ground (apex_lane_home_lend): a squad formed beside a plant that stands a step
+	// outside its seat's lane was turned home every 3 s and never left, 32 units growing to 175 over 15 minutes at
+	// one spot with a target in its lane the whole time (hosted 8-seat game, 12-30)
+	if ((circuit->GetTunable("apex_lane_home_lend", 1.f) > 0.f)
+		&& circuit->IsOurGround(pos))
+	{
+		leashAt = -1;
+		return false;
+	}
 	// out by more than a step before it turns, well in before it is free again
 	if (circuit->IsOwnLane(pos, (leashAt >= 0) ? -100.f : 50.f) || circuit->IsLaneFree(pos)) {
 		leashAt = -1;
@@ -205,10 +317,10 @@ void CAttackTask::StockUpdate()
 			}
 		}
 		ai->LOG("apex: atk-state t=%i f=%i n=%i metal=%.0f pow=%.0f at=%.0f,%.0f state=%i target=%i to=%.0f,%.0f bound=%i freed=%i"
-				" press=%s groups=%i plane=%i ppow=%i preach=%i need=%.0f with=%.0f",
+				" press=%s groups=%i plane=%i ppow=%i preach=%i need=%.0f with=%.0f exit=%s",
 				ai->GetTeamId(), ai->GetLastFrame(), (int)units.size(), metal, attackPower * powerMod, lp.x, lp.z, (int)state,
 				(GetTarget() != nullptr) ? 1 : 0, position.x, position.z, IsLaneBound() ? 1 : 0, isLaneFreed ? 1 : 0,
-				(GetTarget() != nullptr) ? "-" : pressWhy, pressReal, pressLane, pressPow, pressReach, pressNeed, with * powerMod);
+				(GetTarget() != nullptr) ? "-" : pressWhy, pressReal, pressLane, pressPow, pressReach, pressNeed, with * powerMod, atkExit);
 	}
 
 	if ((manager->GetCircuit()->squadHold > 0.f) && (updCount % 32 == 9) && (State::ENGAGE != state) && (leader != nullptr)
@@ -249,6 +361,7 @@ void CAttackTask::StockUpdate()
 	}
 
 	if (LaneLeash()) {
+		atkExit = "leash";
 		return;
 	}
 
@@ -258,6 +371,7 @@ void CAttackTask::StockUpdate()
 	bool wasRegroup = (State::REGROUP == state);
 	bool mustRegroup = IsMustRegroup();
 	if (State::REGROUP == state) {
+		atkExit = "regroup";
 		if (mustRegroup) {
 			CCircuitAI* circuit = manager->GetCircuit();
 			int frame = circuit->GetLastFrame() + FRAMES_PER_SEC * 60;
@@ -308,15 +422,18 @@ void CAttackTask::StockUpdate()
 			if (GetHitTest()(int2(xs, ys), int2(xe, ye))) {
 				state = State::ENGAGE;
 				Attack(frame);
+				atkExit = "engage";
 				return;
 			}
 		}
 	}
 
 	if (!IsQueryReady(leader)) {
+		atkExit = "query";
 		return;
 	}
 
+	atkExit = (GetTarget() == nullptr) ? "notarget" : "path";
 	if (GetTarget() == nullptr) {
 		AIFloat3 pressPos;
 		const char* why = "";
@@ -395,12 +512,58 @@ void CAttackTask::StockFindTarget()
 
 	SetTarget(nullptr);  // make adequate enemy->GetTasks().size()
 	const std::vector<CEnemyManager::SEnemyGroup>& groups = circuit->GetEnemyManager()->GetEnemyGroups();
+	// a target costs the walk to it and the fire it takes to die, net of the repair that reaches it; leaving the
+	// last pick costs the fire its repair gives back meanwhile. Read on distance alone the pick moved to whatever
+	// stood nearest the leader and the building already hurt was left to be repaired
+	const bool killTimeOn = circuit->GetTunable("apex_kill_time", 1.f) > 0.f;
+	const SFire fire = killTimeOn ? SquadFire() : SFire();
+	SRepairGrid repair;
+	float sunk = 0.f, sunkRep = 0.f, sunkDps = 0.f;
+	CEnemyInfo* const last = (killTimeOn && (killId >= 0)) ? circuit->GetEnemyInfo(killId) : nullptr;
+	if (killTimeOn) {
+		repair.Fill(circuit);
+		if (last != nullptr) {
+			const CCircuitDef* ld = last->GetCircuitDef();
+			sunk = std::max(killHp0 - EnemyHp(last), 0.f);
+			sunkDps = (ld != nullptr) ? FireAt(fire, ld) : fire.dpsSurf;
+			float sp = 0.f, hp = 0.f;
+			repair.At(last->GetPos(), killId, sp, hp);
+			sunkRep = (ld != nullptr) ? sp * ld->GetHealth() / std::max(ld->GetBuildTime(), 1.f) : 0.f;
+		}
+	}
+	float bestKillS = 0.f, bestRep = 0.f;
+	// WHAT IS LEFT ALONE GOES ON BURNING: a squad out front weighed only its own walk and fire, and one of 26 that had
+	// picked the raiders in our base dropped them when it became an attack group and stood at the front for two
+	// minutes while 20 of them took the base (Comet 4v4 12-30). The metal a group burns while this squad gets there,
+	// per metal of the squad the walk ties up, brings it nearer: one stray does not turn a front, eight do
+	SBurnGrid burnAt;
+	float squadM = 0.f;
+	burnAt.Fill(circuit, circuit->GetLastFrame());
+	for (CCircuitUnit* u : units) {
+		squadM += u->GetCircuitDef()->GetCostM();
+	}
+	float bestBurn = 0.f, mostBurn = 0.f;
+	std::unordered_map<int, float> burnOf;
 	int pickWeak = 0, pickLane = 0;
 	float pickWeakMax = 0.f;
 	for (unsigned i = 0; i < groups.size(); ++i) {
 		const CEnemyManager::SEnemyGroup& group = groups[i];
 		const bool isOverpowered = maxPower * 0.125f > group.influence;
-		const bool isPassed = hasGoodTarget && isOverpowered;
+		float burn = 0.f;
+		burnOf.clear();
+		for (const ICoreUnit::Id eId : group.units) {
+			CEnemyInfo* e = circuit->GetEnemyInfo(eId);
+			if ((e == nullptr) || e->IsHidden() || (e->GetCircuitDef() == nullptr) || !e->GetCircuitDef()->IsMobile()) {
+				continue;
+			}
+			const float m = burnAt.At(e->GetPos(), e->GetCircuitDef());
+			if (m > 0.f) {
+				burnOf[eId] = m;
+				burn += m;
+			}
+		}
+		mostBurn = std::max(mostBurn, burn);
+		const bool isPassed = hasGoodTarget && isOverpowered && (burn <= 0.f);
 		if (isPassed && (nPlaces <= 0)) {
 			continue;
 		}
@@ -426,7 +589,8 @@ void CAttackTask::StockFindTarget()
 			}
 			const AIFloat3& ePos = enemy->GetPos();
 			const AIFloat3& eVel = enemy->GetVel();
-			if ((eVel.SqLength2D() >= maxSpeed)/* && (eVel.dot2D(pos - ePos) < 0)*/) {  // speed and direction
+			// a faster one is not caught, but one with our buildings in reach stops for them
+			if ((eVel.SqLength2D() >= maxSpeed) && (burnOf.count(eId) == 0)) {
 				continue;
 			}
 
@@ -473,7 +637,34 @@ void CAttackTask::StockFindTarget()
 			if (isPassed && !isLean) {
 				continue;
 			}
-			float sqOEDist = group.vagueMetric * pos.SqDistance2D(ePos) * scale * lane;  // Own to Enemy distance
+			float sqOEDist = pos.SqDistance2D(ePos);
+			float killS = 0.f, rep = 0.f;
+			if (killTimeOn) {
+				const float dps = (edef != nullptr) ? FireAt(fire, edef) : fire.dpsSurf;
+				if (dps > 0.f) {
+					const float hp = EnemyHp(enemy);
+					float repSpeed = 0.f, repHp = 0.f;
+					repair.At(ePos, enemy->GetId(), repSpeed, repHp);
+					rep = (edef != nullptr) ? repSpeed * edef->GetHealth() / std::max(edef->GetBuildTime(), 1.f) : 0.f;
+					// shot through its repair, or after the units that give it: whichever is sooner
+					killS = (hp + repHp) / dps;
+					if (dps > rep) {
+						killS = std::min(killS, hp / (dps - rep));
+					}
+					const float walk = std::sqrt(sqOEDist);
+					float redoS = 0.f;
+					if ((enemy != last) && (sunk > 0.f) && (sunkDps > 0.f)) {
+						redoS = std::min(sunk, sunkRep * (walk / std::max(lowestSpeed, 1.f) + killS)) / sunkDps;
+					}
+					const float d = walk + lowestSpeed * (killS + redoS);
+					sqOEDist = d * d;
+				}
+			}
+			if ((burn > 0.f) && (burnOf.count(eId) > 0)) {
+				const float goS = std::sqrt(sqOEDist) / std::max(lowestSpeed, 1.f);
+				sqOEDist /= SQUARE(1.f + burn * goS / std::max(squadM, 1.f));
+			}
+			sqOEDist *= group.vagueMetric * scale * lane;  // Own to Enemy distance
 			const float unlock = UnlockAt(ePos);
 			if (unlock > 0.f) {
 				sqOEDist /= SQUARE(1.f + unlock / std::max(enemy->GetCost(), 1.f));
@@ -488,15 +679,22 @@ void CAttackTask::StockFindTarget()
 				minSqDist = sqOEDist;
 				bestTarget = enemy;
 				hasGoodTarget |= !isOverpowered;
+				bestKillS = killS;
+				bestRep = rep;
+				bestBurn = (burnOf.count(eId) > 0) ? burn : 0.f;
 			}
 		}
 	}
 
 	if (circuit->GetLastFrame() >= atkPickLogAt) {
 		atkPickLogAt = circuit->GetLastFrame() + FRAMES_PER_SEC * 20;
-		circuit->LOG("apex: atk-pick t=%i f=%i n=%i pow=%.0f at=%.0f,%.0f target=%i groups=%i weak=%i weakMax=%.0f lane=%i freed=%i",
+		circuit->LOG("apex: atk-pick t=%i f=%i n=%i pow=%.0f at=%.0f,%.0f target=%i groups=%i weak=%i weakMax=%.0f lane=%i freed=%i"
+				" kill=%i dps=%.0f killS=%.1f rep=%.0f kept=%i sunk=%.0f sunkRep=%.0f sw=%i swAlive=%i swSunk=%.0f"
+				" burn=%.1f mostBurn=%.1f squadM=%.0f",
 				circuit->GetTeamId(), circuit->GetLastFrame(), (int)units.size(), maxPower, pos.x, pos.z, (bestTarget != nullptr) ? 1 : 0,
-				(int)groups.size(), pickWeak, pickWeakMax, pickLane, isLaneFreed ? 1 : 0);
+				(int)groups.size(), pickWeak, pickWeakMax, pickLane, isLaneFreed ? 1 : 0,
+				killTimeOn ? 1 : 0, fire.dpsSurf, bestKillS, bestRep, ((bestTarget != nullptr) && (bestTarget == last)) ? 1 : 0,
+				sunk, sunkRep, killSw, killSwAlive, killSwSunk, bestBurn, mostBurn, squadM);
 	}
 
 	// trial: the network's places, likeliest first; the first where there is a fight this squad can take, or safe ground, is where it goes.
@@ -633,8 +831,22 @@ void CAttackTask::StockFindTarget()
 	}
 
 	if (bestTarget != nullptr) {
+		const int pickId = bestTarget->GetId();
+		if (pickId != killId) {
+			if (killId >= 0) {
+				++killSw;
+				if (circuit->GetEnemyInfo(killId) != nullptr) {
+					++killSwAlive;
+					killSwSunk += sunk;
+				}
+			}
+			killId = pickId;
+			killHp0 = EnemyHp(bestTarget);
+		}
 		SetTarget(bestTarget);
 		position = GetTarget()->GetPos();
+	} else {
+		killId = -1;
 	}
 	// Return: target, startPos=leader->pos, endPos=position
 }
@@ -732,7 +944,7 @@ bool CAttackTask::StockPressPos(AIFloat3& out, const char*& why)
 	}
 	if (IsLaneBound() && !circuit->IsLaneOpen(guess, pos)) {
 		// as deep as our own base is on our side, down our own lane
-		const float u = 2.f * circuit->laneFrontU - circuit->laneSeats[circuit->laneMe].u;
+		const float u = 2.f * circuit->laneSeats[circuit->laneMe].frontU - circuit->laneSeats[circuit->laneMe].u;
 		guess = circuit->laneAcross * circuit->LaneMid(circuit->laneMe, u) + circuit->laneWay * u;
 		CTerrainManager::CorrectPosition(guess);
 		why = "lane";

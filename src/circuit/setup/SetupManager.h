@@ -97,6 +97,9 @@ public:
 	// The mean centre of every start box that is not our ally team's;
 	// off-map when the script carries no boxes.
 	springai::AIFloat3 GetEnemyBoxCentre() const;
+	// The enemy sides' start boxes, or our real bases mirrored where the boxes do not describe this game
+	const std::vector<utils::SBox>& GetEnemyBoxes() const;
+	const utils::SBox& GetOwnBox() const { return ownBox; }  // the same for our side, as of the last GetEnemyBoxes
 	// The base this seat faces, set by the script (military/arcfront.as); it stands in for the box centre, which on a
 	// half-map box is the middle of their side and drew every seat's army there (his 12-21)
 	void SetFoeBase(const springai::AIFloat3& p) { foeBase = p; }
@@ -104,6 +107,12 @@ public:
 	springai::AIFloat3 GetNearestEnemyBoxCentre(const springai::AIFloat3& pos) const;
 	// ...and its extent: false when there is no enemy box
 	bool GetNearestEnemyBox(const springai::AIFloat3& pos, float& left, float& right, float& top, float& bottom) const;
+private:
+	mutable std::vector<utils::SBox> enemyBoxes;
+	mutable utils::SBox ownBox;
+	mutable int enemyBoxesAt = -1;
+	mutable int enemyBoxesKind = -1;
+public:
 
 private:
 	springai::AIFloat3 foeBase = springai::AIFloat3(-1.f, 0.f, -1.f);

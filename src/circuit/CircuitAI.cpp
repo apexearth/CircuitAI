@@ -19,6 +19,7 @@
 #include "module/MilitaryManager.h"
 #include "resource/MetalManager.h"
 #include "terrain/TerrainManager.h"
+#include "terrain/WalkField.h"
 #include "map/GridAnalyzer.h"
 #include "map/InfluenceMap.h"   // unconditionally: the DEBUG_VIS include below is gated
 #include "terrain/path/PathFinder.h"
@@ -836,7 +837,7 @@ int CCircuitAI::Init(int skirmishAIId, const struct SSkirmishAICallback* sAICall
 
 	{
 		const char* ownStart = sAICallback->SkirmishAI_OptionValues_getValueByKey(skirmishAIId, "own_start");
-		if ((ownStart != nullptr) && (std::atoi(ownStart) > 0) && setupManager->HasStartBoxes()
+		if (((ownStart == nullptr) || (std::atoi(ownStart) > 0)) && setupManager->HasStartBoxes()
 				&& setupManager->CanChooseStartPos() && metalManager->HasMetalSpots()) {
 			setupManager->PickOwnStart();
 		}
@@ -5091,4 +5092,5 @@ void CCircuitAI::PrepareAreaUpdate()
 // apex: the learned army (AI option "learned_army")
 #include "LearnedArmy.inc"
 // apex: lanes (AI options squad_lane, squad_lend, squad_push; BAR Learned's squad trial, 12-28)
+#include "WalkFront.inc"
 #include "SquadNet.inc"

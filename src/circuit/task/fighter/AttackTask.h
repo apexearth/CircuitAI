@@ -23,6 +23,7 @@ public:
 	int pressReal = -1, pressLane = 0, pressPow = 0, pressReach = 0;
 	float pressNeed = 0.f;
 	const char* pressWhy = "-";
+	const char* atkExit = "-";  // where the last update left off
 	CAttackTask(ITaskModule* mgr, float minPower, float powerMod);
 	virtual ~CAttackTask();
 
@@ -41,6 +42,8 @@ public:
 
 private:
 	bool atStage = false;
+	void LogArrive();
+	int arriveLogAt = 0;
 	void AssignSlots(int frame);
 	struct SFoePt { springai::AIFloat3 pos; float reach; float power; };
 	void ChooseFlank(const springai::AIFloat3& tgtPos, int key, int tgtGroup, const std::vector<SFoePt>& foes,
