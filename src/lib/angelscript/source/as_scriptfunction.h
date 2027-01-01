@@ -370,6 +370,10 @@ public:
 		// Used during exception handling, byte code serialization, debugging, and context serialization
 		asCArray<asSScriptVariable*>    variables;
 
+		// apex: stack offsets of the object variables a call must null, picked out of variables at the first call
+		asCArray<int>                   heapVars;
+		bool                            heapVarsSet;
+
 		// Store position, line number pairs for debug information
 		asCArray<int>                   lineNumbers;
 		// Store the script section where the code was declared

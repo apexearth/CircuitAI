@@ -283,6 +283,8 @@ void RegisterScriptArray(asIScriptEngine *engine, bool defaultArray)
 	}
 }
 
+void MarkFast(asIScriptEngine *engine, int id, int op);  // as_context.cpp
+
 static void RegisterScriptArray_Native(asIScriptEngine *engine)
 {
 	int r = 0;
@@ -311,7 +313,9 @@ static void RegisterScriptArray_Native(asIScriptEngine *engine)
 
 	// The index operator returns the template subtype
 	r = engine->RegisterObjectMethod("array<T>", "T &opIndex(uint index)", asMETHODPR(CScriptArray, At, (asUINT), void*), asCALL_THISCALL); assert( r >= 0 );
+	MarkFast(engine, r, 1);
 	r = engine->RegisterObjectMethod("array<T>", "const T &opIndex(uint index) const", asMETHODPR(CScriptArray, At, (asUINT) const, const void*), asCALL_THISCALL); assert( r >= 0 );
+	MarkFast(engine, r, 1);
 
 	// Support for foreach
 	r = engine->RegisterObjectMethod("array<T>", "uint opForBegin() const", asFUNCTIONPR(CScriptArray_opForBegin, (const CScriptArray *), asUINT), asCALL_CDECL_OBJLAST); assert(r >= 0);
@@ -334,6 +338,7 @@ static void RegisterScriptArray_Native(asIScriptEngine *engine)
 	// TODO: Register as size() for consistency with other types
 #if AS_USE_ACCESSORS != 1
 	r = engine->RegisterObjectMethod("array<T>", "uint length() const", asMETHOD(CScriptArray, GetSize), asCALL_THISCALL); assert( r >= 0 );
+	MarkFast(engine, r, 2);
 #endif
 	r = engine->RegisterObjectMethod("array<T>", "void reserve(uint length)", asMETHOD(CScriptArray, Reserve), asCALL_THISCALL); assert( r >= 0 );
 	r = engine->RegisterObjectMethod("array<T>", "void resize(uint length)", asMETHODPR(CScriptArray, Resize, (asUINT), void), asCALL_THISCALL); assert( r >= 0 );

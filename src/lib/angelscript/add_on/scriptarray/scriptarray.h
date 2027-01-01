@@ -105,6 +105,19 @@ public:
 	void EnumReferences(asIScriptEngine *engine);
 	void ReleaseAllHandles(asIScriptEngine *engine);
 
+	// apex: At() and GetSize() for the interpreter, which reads arrays without a call. False: out of bounds, the call reports it
+	struct SBuf { asDWORD maxElements; asDWORD numElements; asBYTE data[1]; };
+	inline bool FastAt(asUINT index, void *&out) const
+	{
+		const SBuf *b = (const SBuf*)buffer;
+		if( b == 0 || index >= b->numElements )
+			return false;
+		asBYTE *p = const_cast<asBYTE*>(b->data) + (size_t)elementSize*index;
+		out = ((subTypeId & asTYPEID_MASK_OBJECT) && !(subTypeId & asTYPEID_OBJHANDLE)) ? *(void**)p : p;
+		return true;
+	}
+	inline asUINT FastSize() const { return ((const SBuf*)buffer)->numElements; }
+
 protected:
 	mutable int     refCount;
 	mutable bool    gcFlag;

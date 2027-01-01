@@ -119,6 +119,14 @@ struct asSSystemFunctionInterface
 	};
 	asCArray<SClean>     cleanArgs;
 
+	// apex: what the interpreter does itself instead of calling out (1 = array index, 2 = array length)
+	asBYTE               fastOp;
+	// apex: how the arguments go to the native call, worked out at the first call (0 = not yet, 1 = known, 2 = the general way)
+	mutable asBYTE       planState;
+	mutable asBYTE       planCount;
+	mutable asBYTE       planFloats; // bit per register argument passed as float
+	mutable asBYTE       planQword[8];
+
 	asSSystemFunctionInterface()
 	{ 
 		Clear(); 
@@ -143,6 +151,8 @@ struct asSSystemFunctionInterface
 		compositeOffset     = 0;
 		isCompositeIndirect = false;
 		auxiliary           = 0;
+		fastOp              = 0;
+		planState           = 0;
 
 		paramAutoHandles.SetLength(0);
 		cleanArgs.SetLength(0);
@@ -162,6 +172,8 @@ struct asSSystemFunctionInterface
 		compositeOffset     = in.compositeOffset;
 		isCompositeIndirect = in.isCompositeIndirect;
 		auxiliary           = in.auxiliary;
+		fastOp              = in.fastOp;
+		planState           = 0;
 
 		cleanArgs           = in.cleanArgs;
 		paramAutoHandles    = in.paramAutoHandles;

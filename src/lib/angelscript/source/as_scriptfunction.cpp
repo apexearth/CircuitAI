@@ -395,6 +395,7 @@ void asCScriptFunction::AllocateScriptFunctionData()
 	scriptData->scriptSectionIdx = -1;
 	scriptData->declaredAt       = 0;
 	scriptData->jitFunction      = 0;
+	scriptData->heapVarsSet      = false;
 }
 
 void asCScriptFunction::DeallocateScriptFunctionData()

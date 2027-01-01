@@ -422,7 +422,9 @@ bool ISquadTask::IsMustRegroup()
 					unit->CmdStop();
 					unit->CmdSetMoveState(CCircuitDef::MoveType::ROAM);
 				)
-				circuit->Garbage(unit, "stuck");
+				// not dropped as broken: it stood without an order for the rest of the game. CanMoveToPos is no test of it,
+				// it refused the ground 66 units had just walked onto
+				circuit->LeaveSquad(unit);
 //				circuit->GetBuilderManager()->EnqueueTask(TaskB::Reclaim(IBuilderTask::Priority::HIGH, unit));
 			}
 		}
@@ -478,7 +480,7 @@ bool ISquadTask::IsMustRegroup()
 				leader->CmdStop();
 				leader->CmdSetMoveState(CCircuitDef::MoveType::ROAM);
 			)
-			circuit->Garbage(leader, "stuck");
+			circuit->LeaveSquad(leader);
 //			circuit->GetBuilderManager()->EnqueueTask(TaskB::Reclaim(IBuilderTask::Priority::HIGH, leader));
 		}
 		prevGroupPos = groupPos;
@@ -726,6 +728,47 @@ void ISquadTask::AssignFlierSlots(int frame)
 		flierLogAt = frame + FRAMES_PER_SEC * 60;
 		manager->GetCircuit()->LOG("apex: squad air-formation n=%d cols=%d spacing=%.0f splash=%.0f", n, cols, s, flierSplash);
 	}
+}
+
+// WHAT DIES TAKES THE WING WITH IT: gunships hover at about two thirds of their range, 250 from a commander whose
+// explosion reaches 350, and 15 of 16 died in the frame he did. Once his health is down to what the wing deals while
+// the orders go round and the rest fly clear, only the finishers stay: each one is lost to the blast, and fewer of
+// them leave him shooting for longer. -1: everyone fires.
+int ISquadTask::BlastFinishers() const
+{
+	static constexpr float CLEAR_S = 3.f;  // up to 2 s between orders, 1 s to fly out
+	CEnemyInfo* e = GetTarget();
+	CCircuitDef* ed = (e != nullptr) ? e->GetCircuitDef() : nullptr;
+	if ((ed == nullptr) || (ed->GetBlastRadius() <= 1.f) || (ed->GetBlastDamage() <= 0.f)) {
+		return -1;
+	}
+	const SFire f = SquadFire();
+	const float dps = FireAt(f, ed);
+	const float hp = EnemyHp(e);
+	if ((dps <= 0.f) || (hp > dps * CLEAR_S)) {
+		return -1;
+	}
+	CCircuitAI* circuit = manager->GetCircuit();
+	const int frame = circuit->GetLastFrame();
+	const float R = ed->GetBlastRadius();
+	float cost = 0.f;
+	bool lethal = false;
+	for (CCircuitUnit* u : units) {
+		cost += u->GetCircuitDef()->GetCostM();
+		const float x = u->GetPos(frame).distance2D(e->GetPos()) / R;
+		if (x < 1.f) {
+			const float dmg = ed->GetBlastDamage() * (1.f - x) / std::max(1.f - x * ed->GetBlastEdge(), 0.01f);
+			lethal |= dmg >= u->GetCircuitDef()->GetHealth();
+		}
+	}
+	const float n = (float)units.size();
+	if (!lethal || (n < 2.f) || (cost <= 0.f)) {
+		return -1;
+	}
+	// k planes lost cost k * cost/n; he fires for hp / (k * dps/n) seconds: the k where the two sum least
+	const float fireM = circuit->DpsVs(ed, f.air) * f.mph;
+	const float k = std::sqrt(hp * fireM * n * n / (dps * cost));
+	return std::min(std::max((int)std::ceil(k), 1), (int)units.size());
 }
 
 float ISquadTask::EnemyHp(CEnemyInfo* e)
@@ -1315,8 +1358,13 @@ void ISquadTask::Attack(const int frame, const bool isGround)
 	std::advance(it, rangeUnits.begin()->second.size() / 2);  // TODO: Optimize
 	AIFloat3 dir = (*it)->GetPos(frame) - tPos;
 
-	if (leader->GetCircuitDef()->IsPlane() || (std::fabs(dir.y) > leader->GetCircuitDef()->GetMaxRange() * 0.5f)) {
-		if (isRepeatAttack) {
+	// Most gunships' guns are fixed forward: a ring point plus a set-target flies them side-on or away from what they
+	// are to shoot. The attack order turns the hull, and holds it at range.
+	if (leader->GetCircuitDef()->IsAbleToFly() || (std::fabs(dir.y) > leader->GetCircuitDef()->GetMaxRange() * 0.5f)) {
+		const bool isNew = GetTarget()->GetId() != engTgt;
+		engTgt = GetTarget()->GetId();
+		if (isRepeatAttack || isNew) {
+			attackFrame = frame;
 			for (CCircuitUnit* unit : units) {
 				if (unit->Blocker() != nullptr) {
 					continue;  // Do not interrupt current action

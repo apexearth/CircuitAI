@@ -1052,6 +1052,8 @@ void CCircuitAI::DrainDeferredReleases()
 	}
 }
 
+static void RehomeStaleTask(CCircuitAI* circuit, CCircuitUnit* unit, const char* at);
+
 int CCircuitAI::Update(int frame)
 {
 	const auto perfT0 = std::chrono::steady_clock::now();
@@ -1073,6 +1075,17 @@ int CCircuitAI::Update(int frame)
 		UnitDestroyed(unit, nullptr);
 		UnregisterTeamUnit(unit);
 		garbage.erase(unit);  // NOTE: UnregisterTeamUnit may erase unit
+	}
+	if (!squadLeavers.empty()) {
+		const auto leaver = squadLeavers.back();
+		squadLeavers.pop_back();
+		CCircuitUnit* unit = GetTeamUnit(leaver.first);
+		if ((unit != nullptr) && !unit->IsDead()) {
+			RehomeStaleTask(this, unit, "leaver");
+			if ((unit->GetTask() != nullptr) && (unit->GetTask() == leaver.second)) {  // still in the squad that left it
+				unit->GetTask()->RemoveAssignee(unit);
+			}
+		}
 	}
 
 	// apex: a dev gadget that commands some of our units itself (dev_armynet, dev_arena) marks them
@@ -1301,13 +1314,13 @@ int CCircuitAI::Update(int frame)
 		LOG("apex: perf reach worst=%.0f maxReach=%.0f def=%s n=%u rebuildMs=%.1f/%u",
 				(perfReachWorst < std::numeric_limits<float>::max()) ? perfReachWorst : 0.f,
 				perfReachMax,
-				(perfReachMaxDef != nullptr) ? perfReachMaxDef->GetDef()->GetName() : "-",
+				(perfReachMaxDef >= 0) ? GetCircuitDef(perfReachMaxDef)->GetDef()->GetName() : "-",
 				(unsigned)reachCache.size(), perfReachRebuildNs / 1e6, perfReachRebuilds);
 		perfReachRebuildNs = 0;
 		perfReachRebuilds = 0;
 		perfReachWorst = std::numeric_limits<float>::max();
 		perfReachMax = 0.f;
-		perfReachMaxDef = nullptr;
+		perfReachMaxDef = -1;
 		perfFeatSweep = 0; perfFeatCalls = 0;
 		perfReachSweep = 0; perfReachCalls = 0;
 		perfOwnSweep = 0; perfOwnCalls = 0;
@@ -2937,7 +2950,7 @@ void CCircuitAI::RecordFoeRefresh()
 		if ((d == nullptr) || !d->IsAttacker() || d->IsRoleBuilder()) {
 			continue;
 		}
-		byDef[d] += d->GetCostM();
+		byDef[GetCircuitDef(d->GetId())] += d->GetCostM();  // our own def: theirs dies with the ally that made it
 	}
 	recFoe.assign(byDef.begin(), byDef.end());
 	recFoeTotal = .0f;
@@ -4393,7 +4406,7 @@ void CCircuitAI::RebuildReachCache()
 		}
 		if (reach > perfReachMax) {
 			perfReachMax = reach;
-			perfReachMaxDef = edef;
+			perfReachMaxDef = edef->GetId();
 		}
 		const springai::AIFloat3& p = e->GetPos();
 		reachCache.push_back({p.x, p.z, reach, edef->GetSpeed(), edef->GetAutoShellSpeed(rt),
@@ -4629,6 +4642,19 @@ void CCircuitAI::GiveUnits(std::vector<CCircuitUnit*>&& units, int newTeamId)
 	economy->SendUnits(migrants, newTeamId);
 }
 
+// Out of its squad and back to the idle ones at the start of a later frame: the squad asking is in its own update
+void CCircuitAI::LeaveSquad(CCircuitUnit* unit)
+{
+	for (const auto& l : squadLeavers) {
+		if (l.first == unit->GetId()) {
+			return;
+		}
+	}
+	squadLeavers.emplace_back(unit->GetId(), unit->GetTask());
+	LOG("apex: squad-left-behind t=%i id=%i def=%s metal=%.0f", teamId, unit->GetId(),
+			unit->GetCircuitDef()->GetDef()->GetName(), unit->GetCircuitDef()->GetCostM());
+}
+
 void CCircuitAI::Garbage(CCircuitUnit* unit, const char* reason)
 {
 	// NOTE: Happens because engine can send EVENT_UNIT_FINISHED after EVENT_UNIT_DESTROYED.
@@ -4637,6 +4663,8 @@ void CCircuitAI::Garbage(CCircuitUnit* unit, const char* reason)
 		return;  // given away or destroyed already: a second UnitDestroyed re-counts it
 	}
 	garbage.insert(unit);
+	LOG("apex: unit-dropped t=%i id=%i def=%s metal=%.0f why=%s", teamId, unit->GetId(),
+			unit->GetCircuitDef()->GetDef()->GetName(), unit->GetCircuitDef()->GetCostM(), reason);
 #ifdef DEBUG_LOG
 	LOG("AI: %i | Garbage unit: %i | reason: %s", skirmishAIId, unit->GetId(), reason);
 #endif

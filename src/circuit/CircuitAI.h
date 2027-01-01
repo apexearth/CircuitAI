@@ -285,6 +285,8 @@ public:
 	// apex: how late our orders land, sampled by CMoveAction (sent -> in the unit's queue), smoothed; 0 until measured
 	void NoteOrderLag(int frames);
 	float GetOrderLagSec() const { return orderLagF / FRAMES_PER_SEC; }
+	// frames, 0 under the probe's own cadence
+	int GetRealOrderLag() const { return (GetOrderLagSec() > ORDER_LAG_REAL_S) ? int(orderLagF) : 0; }
 	int GetOrderLagN() const { return orderLagN; }
 	// the script's TUNE_X constants, as the default of apex_x for every C++ read (tunables.as is the one config)
 	void SetScriptDefaults(std::unordered_map<std::string, float>&& defs);
@@ -581,6 +583,8 @@ public:
 	float GetBuilderThreatAt(const springai::AIFloat3& pos) const;
 	float GetUnitThreatAt(CCircuitUnit* unit, const springai::AIFloat3& pos) const;
 	void Garbage(CCircuitUnit* unit, const char* reason);
+	void LeaveSquad(CCircuitUnit* unit);
+	std::vector<std::pair<ICoreUnit::Id, const void*>> squadLeavers;  // the task only to compare, it may be freed
 	CCircuitUnit* GetTeamUnit(ICoreUnit::Id unitId) const;
 	const Units& GetTeamUnits() const { return teamUnits; }
 
@@ -970,7 +974,7 @@ private:
 	float perfReachMax = 0.f;
 	uint64_t perfReachRebuildNs = 0;
 	unsigned perfReachRebuilds = 0;
-	CCircuitDef* perfReachMaxDef = nullptr;
+	int perfReachMaxDef = -1;  // def id
 	uint64_t perfOwnSweep = 0;    // own units visited by GetOwn*Near/OfDef
 	unsigned perfOwnCalls = 0;
 	// ...split four ways, because "own" named a helper family, not a helper, and
@@ -1062,6 +1066,7 @@ private:
 	std::string armyNetSize;         // the lobby's model size, passed as --size; empty = the package default
 	bool ArmyNetSeatTaken() const;
 	void ArmyNetStopHelper();
+	int HostPlayer();
 	void ArmyNetChat(int playerId, const char* message);
 	void ArmyNetChatCmd(int playerId, const std::string& m);
 	void ArmyNetAirSync();

@@ -184,7 +184,11 @@ void CTerrainData::Init(CCircuitAI* circuit)
 			std::shared_ptr<MoveData> moveData(def->GetMoveData());
 			float maxSlope = moveData->GetMaxSlope();
 			float depth = moveData->GetDepth();
-			float minWaterDepth = (moveData->GetSpeedModClass() == MoveDef::Ship) ? depth : def->GetMinWaterDepth();
+			// a hover's own minWaterDepth is where it may be built, not where it goes: leganavybattleship (15, HOVER7)
+			// had no land area, no path over land, and was dropped as helpless on a dry map
+			const auto modClass = moveData->GetSpeedModClass();
+			float minWaterDepth = (modClass == MoveDef::Ship) ? depth
+					: (modClass == MoveDef::Hover) ? std::min(def->GetMinWaterDepth(), -10e6f) : def->GetMinWaterDepth();
 			float maxWaterDepth = def->GetMaxWaterDepth();
 			bool canHover = def->IsAbleToHover();
 			bool canFloat = def->IsFloater();  // TODO: Remove submarines from floaters? @see CCircuitDef::isSubmarine
@@ -686,6 +690,9 @@ bwem::CGridAnalyzer::SConfig CTerrainData::ReadConfig(CCircuitAI* circuit)
 
 void CTerrainData::DelegateAuthority(CCircuitAI* curOwner)
 {
+	if (aiToUpdate <= 0) {  // an area pass still on the old owner's scheduler dies with it
+		isUpdating = false;
+	}
 	for (CCircuitAI* circuit : gameAttribute->GetCircuits()) {
 		if (circuit->IsInitialized() && (circuit != curOwner)) {
 			map = circuit->GetMap();

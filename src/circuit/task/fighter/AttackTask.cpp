@@ -69,8 +69,11 @@ bool CAttackTask::CanAssignTo(CCircuitUnit* unit) const
 	}
 
 	const int frame = manager->GetCircuit()->GetLastFrame();
+	// 1000 is a walk; aircraft are bounded by the flight time (CheckMergeTask) alone: at the walkers' distance 23 Epic
+	// Dragons over one front were 23 squads, each too weak for what they met
+	const bool bothFly = leader->GetCircuitDef()->IsAbleToFly() && unit->GetCircuitDef()->IsAbleToFly();
 	const float mergeR = 1000.f * std::max(1.f, manager->GetCircuit()->GetMilitaryManager()->GetSplitMul());
-	if (leader->GetPos(frame).SqDistance2D(unit->GetPos(frame)) > SQUARE(mergeR)) {
+	if (!bothFly && (leader->GetPos(frame).SqDistance2D(unit->GetPos(frame)) > SQUARE(mergeR))) {
 		return false;
 	}
 	if (!IsStockTask()
@@ -556,7 +559,7 @@ bool CAttackTask::MarchEnemyBox()
 		std::vector<SFoePt> foes;
 		for (const CEnemyManager::SEnemyGroup& g : circuit->GetEnemyManager()->GetEnemyGroups()) {
 			if (g.pos.SqDistance2D(dest) < SQUARE(R * 2.f)) {
-				foes.push_back({g.pos, highestRange + DEFAULT_SLACK * 4, g.influence});
+				foes.push_back({g.pos, highestRange + DEFAULT_SLACK * 4, FoePower(g)});
 			}
 		}
 		ChooseFlank(dest, FLANK_BOX, -1, foes, SideArrivals(dest, FLANK_BOX, 0.f), "box");
@@ -778,7 +781,7 @@ void CAttackTask::ChooseFlank(const AIFloat3& tgtPos, int key, int tgtGroup, con
 		float danger = 0.f;
 		for (int gi = 0; gi < (int)groups.size(); ++gi) {
 			if ((gi != tgtGroup) && (groups[gi].pos.SqDistance2D(w) < SQUARE(R))) {
-				danger += groups[gi].influence;
+				danger += FoePower(groups[gi]);
 			}
 		}
 		const float value = std::max(1.f + mul * (eng * line - 1.f), 0.1f);
@@ -907,6 +910,36 @@ bool CAttackTask::UnlockPays(const std::vector<int>& gUnits, float gCost, float 
 			circuit->GetTeamId(), leader->GetCircuitDef()->GetDef()->GetName(), ourM, r, killed, saved, gain, pays ? 1 : 0);
 	}
 	return pays;
+}
+
+CCircuitDef::ThreatType CAttackTask::FoeGuns() const
+{
+	return leader->GetCircuitDef()->IsAbleToFly() ? CCircuitDef::ThreatType::AIR : CCircuitDef::ThreatType::SURF;
+}
+
+// A group's power as this squad meets it: to a squad that flies (squads never mix), the share of it that can aim at
+// aircraft. Counted whole, a lone epic flyer read 21 of 24 groups as too strong and stayed over its own base.
+float CAttackTask::FoePower(const CEnemyManager::SEnemyGroup& group) const
+{
+	if (!leader->GetCircuitDef()->IsAbleToFly()) {
+		return group.influence;
+	}
+	CCircuitAI* circuit = manager->GetCircuit();
+	float all = 0.f, up = 0.f;
+	for (const ICoreUnit::Id eId : group.units) {
+		CEnemyInfo* e = circuit->GetEnemyInfo(eId);
+		CCircuitDef* d = (e != nullptr) ? e->GetCircuitDef() : nullptr;
+		if ((d == nullptr) || !d->IsAttacker()) {
+			continue;
+		}
+		const float air = d->GetAirThreat();
+		const float most = std::max(air, d->GetSurfThreat());
+		if (most > 0.f) {
+			all += e->GetInfluence();
+			up += e->GetInfluence() * air / most;
+		}
+	}
+	return (all > 0.f) ? group.influence * up / all : group.influence;
 }
 
 void CAttackTask::FindTarget()
@@ -1125,14 +1158,18 @@ void CAttackTask::FindTarget()
 		}
 		return withUs;
 	};
+	std::vector<float> foePow(groups.size(), 0.f);
+	for (size_t i = 0; i < groups.size(); ++i) {
+		foePow[i] = FoePower(groups[i]);
+	}
 	if (strongMem) {
 		bool still = false;
 		const float track = SQUARE(2.f * highestRange);
 		for (size_t gi = 0; gi < groups.size(); ++gi) {
 			const CEnemyManager::SEnemyGroup& g = groups[gi];
 			if ((g.pos.SqDistance2D(strongPos) < track)
-				&& (maxPower <= g.influence * odds) && (sideAt(gi) <= g.influence * odds)
-				&& (withUsPow() <= g.influence * odds))
+				&& (maxPower <= foePow[gi] * odds) && (sideAt(gi) <= foePow[gi] * odds)
+				&& (withUsPow() <= foePow[gi] * odds))
 			{
 				strongPos = g.pos;
 				still = true;
@@ -1153,20 +1190,20 @@ void CAttackTask::FindTarget()
 			CEnemyInfo* e = circuit->GetEnemyInfo(eId);
 			CCircuitDef* ed = (e != nullptr) ? e->GetCircuitDef() : nullptr;
 			if ((ed != nullptr) && ed->IsAttacker()) {
-				reachG[j] = std::max(reachG[j], float(ed->GetThreatRange(CCircuitDef::ThreatType::SURF)) * inflCell);
+				reachG[j] = std::max(reachG[j], float(ed->GetThreatRange(FoeGuns())) * inflCell);
 			}
 		}
 	}
 	std::vector<float> nearInfl(groups.size(), 0.f);
 	int pooledN = 0;
 	for (size_t i = 0; i < groups.size(); ++i) {
-		nearInfl[i] = groups[i].influence;
+		nearInfl[i] = foePow[i];
 		for (size_t j = 0; j < groups.size(); ++j) {
 			if ((j != i) && (groups[j].pos.SqDistance2D(groups[i].pos) < SQUARE(reachG[j] + highestRange))) {
-				nearInfl[i] += groups[j].influence;
+				nearInfl[i] += foePow[j];
 			}
 		}
-		pooledN += (nearInfl[i] > groups[i].influence) ? 1 : 0;
+		pooledN += (nearInfl[i] > foePow[i]) ? 1 : 0;
 	}
 
 	// apex_target_value: a group is the metal it holds over the time to reach and clear it
@@ -1237,7 +1274,7 @@ void CAttackTask::FindTarget()
 			for (const ICoreUnit::Id eId : group.units) {
 				CEnemyInfo* e = outgunnedNear ? nullptr : circuit->GetEnemyInfo(eId);
 				CCircuitDef* ed = (e != nullptr) ? e->GetCircuitDef() : nullptr;
-				const float reach = (ed != nullptr) ? float(ed->GetThreatRange(CCircuitDef::ThreatType::SURF)) * inflCell : 0.f;
+				const float reach = (ed != nullptr) ? float(ed->GetThreatRange(FoeGuns())) * inflCell : 0.f;
 				if ((ed != nullptr) && ed->IsMobile() && ed->IsAttacker()
 					&& (pos.SqDistance2D(e->GetPos()) < SQUARE(reach)))
 				{

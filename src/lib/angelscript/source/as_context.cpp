@@ -47,6 +47,7 @@
 #include "as_debug.h" // mkdir()
 #include "as_bytecode.h"
 #include "as_scriptobject.h"
+#include "../add_on/scriptarray/scriptarray.h"
 
 #ifdef _MSC_VER
 #pragma warning(disable:4702) // unreachable code
@@ -1821,6 +1822,30 @@ int asCContext::PopState()
 }
 
 // internal
+void MarkFast(asIScriptEngine *engine, int id, int op)
+{
+	asCScriptFunction *f = static_cast<asCScriptFunction*>(engine->GetFunctionById(id));
+	if( f && f->sysFuncIntf )
+		f->sysFuncIntf->fastOp = (asBYTE)op;
+}
+
+// apex: a script object counts its own references; only registered types go through the registered call
+static inline void ObjAddRef(asCScriptEngine *engine, asCObjectType *ot, void *obj)
+{
+	if( ot->flags & asOBJ_SCRIPT_OBJECT )
+		((asCScriptObject*)obj)->asCScriptObject::AddRef();
+	else
+		engine->CallObjectMethod(obj, ot->beh.addref);
+}
+
+static inline void ObjRelease(asCScriptEngine *engine, asCObjectType *ot, void *obj)
+{
+	if( ot->flags & asOBJ_SCRIPT_OBJECT )
+		((asCScriptObject*)obj)->asCScriptObject::Release();
+	else
+		engine->CallObjectMethod(obj, ot->beh.release);
+}
+
 int asCContext::PushCallState()
 {
 	// PushCallState is called whenever we already have m_callStack n*CALLSTACK_FRAME_SIZE memory
@@ -2126,17 +2151,22 @@ void asCContext::PrepareScriptFunction()
 	// Set all object variables to 0 to guarantee that they are null before they are used
 	// Only variables on the heap should be cleared. The rest will be cleared by calling the constructor
 	// TODO: Need a fast way to iterate over this list (perhaps a pointer in variables to give index of next object var, or perhaps just order the array with object types first)
-	for (asUINT n = m_currentFunction->scriptData->variables.GetLength(); n-- > 0; )
+	asCScriptFunction::ScriptFunctionData *data = m_currentFunction->scriptData;
+	if( !data->heapVarsSet )
 	{
-		asSScriptVariable *var = m_currentFunction->scriptData->variables[n];
-
-		// Don't clear the function arguments
-		if (var->stackOffset <= 0)
-			continue;
-
-		if( var->onHeap && (var->type.IsObject() || var->type.IsFuncdef()) )
-			*(asPWORD*)&m_regs.stackFramePointer[-var->stackOffset] = 0;
+		// apex: the variables were all walked on every call
+		data->heapVarsSet = true;
+		for( asUINT n = data->variables.GetLength(); n-- > 0; )
+		{
+			const asSScriptVariable *var = data->variables[n];
+			// Don't clear the function arguments
+			if( var->stackOffset > 0 && var->onHeap && (var->type.IsObject() || var->type.IsFuncdef()) )
+				data->heapVars.PushLast(var->stackOffset);
+		}
 	}
+	const int *hv = data->heapVars.AddressOf();
+	for( asUINT n = data->heapVars.GetLength(); n-- > 0; )
+		*(asPWORD*)&m_regs.stackFramePointer[-hv[n]] = 0;
 
 	// Initialize the stack pointer with the space needed for local variables
 	m_regs.stackPointer -= m_currentFunction->scriptData->variableSpace;
@@ -2989,6 +3019,15 @@ static const void *const dispatch_table[256] = {
 			// Get function ID from the argument
 			int i = asBC_INTARG(l_bc);
 
+			if( m_engine->scriptFunctions[i]->sysFuncIntf->fastOp == 2 && *(void**)l_sp )
+			{
+				*(asDWORD*)&m_regs.valueRegister = (*(const CScriptArray**)l_sp)->FastSize();
+				m_regs.objectType = 0;
+				l_sp += AS_PTR_SIZE;
+				l_bc += 2;
+				NEXT_INSTRUCTION();
+			}
+
 			// Need to move the values back to the context as the called functions
 			// may use the debug interface to inspect the registers
 			m_regs.programPointer    = l_bc;
@@ -3231,7 +3270,7 @@ static const void *const dispatch_table[256] = {
 				{
 					asASSERT( (objType->flags & asOBJ_NOCOUNT) || beh->release );
 					if( beh->release )
-						m_engine->CallObjectMethod((void*)(asPWORD)*a, beh->release);
+						ObjRelease(m_engine, objType, (void*)(asPWORD)*a);
 				}
 				else
 				{
@@ -3305,10 +3344,10 @@ static const void *const dispatch_table[256] = {
 			{
 				// Release previous object held by destination pointer
 				if( *d != 0 && beh->release )
-					m_engine->CallObjectMethod(*d, beh->release);
+					ObjRelease(m_engine, objType, *d);
 				// Increase ref counter of wanted object
 				if( s != 0 && beh->addref )
-					m_engine->CallObjectMethod(s, beh->addref);
+					ObjAddRef(m_engine, objType, s);
 			}
 
 			// Set the new object in the destination
@@ -4582,10 +4621,10 @@ static const void *const dispatch_table[256] = {
 			{
 				// Release previous object held by destination pointer
 				if( *d != 0 && beh->release )
-					m_engine->CallObjectMethod(*d, beh->release);
+					ObjRelease(m_engine, objType, *d);
 				// Increase ref counter of wanted object
 				if( s != 0 && beh->addref )
-					m_engine->CallObjectMethod(s, beh->addref);
+					ObjAddRef(m_engine, objType, s);
 			}
 
 			// Set the new object in the destination
@@ -4819,6 +4858,20 @@ static const void *const dispatch_table[256] = {
 		{
 			// Get function ID from the argument
 			int i = asBC_INTARG(l_bc);
+
+			// apex: an array element is read here; the call is only for the out of bounds and null cases
+			if( m_engine->scriptFunctions[i]->sysFuncIntf->fastOp == 1 )
+			{
+				const CScriptArray *arr = *(const CScriptArray**)l_sp;
+				void *elem;
+				if( arr && arr->FastAt(*(asUINT*)(l_sp + AS_PTR_SIZE), elem) )
+				{
+					*(asPWORD*)&m_regs.valueRegister = (asPWORD)elem;
+					l_sp += AS_PTR_SIZE + 1;
+					l_bc += 2;
+					NEXT_INSTRUCTION();
+				}
+			}
 
 			// Need to move the values back to the context as the called functions
 			// may use the debug interface to inspect the registers

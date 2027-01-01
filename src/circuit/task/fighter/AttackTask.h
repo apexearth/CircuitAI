@@ -9,6 +9,8 @@
 #define SRC_CIRCUIT_TASK_FIGHTER_ATTACKTASK_H_
 
 #include "task/fighter/SquadTask.h"
+#include "unit/CircuitDef.h"
+#include "unit/enemy/EnemyManager.h"
 
 #include <vector>
 
@@ -22,6 +24,9 @@ public:
 	// weakest one refused for power, and what was chosen ("front" = none, the squad went to the front post)
 	int pressReal = -1, pressLane = 0, pressPow = 0, pressReach = 0;
 	float pressNeed = 0.f;
+	void LaneStandFree(const char* why);
+	springai::AIFloat3 standPos = springai::AIFloat3(-1.f, 0.f, -1.f);
+	int standAt = -1, standSeen = -1;
 	const char* pressWhy = "-";
 	const char* atkExit = "-";  // where the last update left off
 	CAttackTask(ITaskModule* mgr, float minPower, float powerMod);
@@ -51,6 +56,8 @@ private:
 	bool FlankStep(const springai::AIFloat3& tgtPos, int key, int frame, springai::AIFloat3& via);
 	springai::AIFloat3 SideArrivals(const springai::AIFloat3& at, int key, float nearR) const;
 	void FindTarget();
+	CCircuitDef::ThreatType FoeGuns() const;
+	float FoePower(const CEnemyManager::SEnemyGroup& group) const;
 	// a counter of theirs offered on the team board (unlock.as): its worth at p, and whether a fight we would lose pays
 	float UnlockAt(const springai::AIFloat3& p) const;
 	bool UnlockPays(const std::vector<int>& gUnits, float gCost, float ours, float theirs);  // ICoreUnit::Id is int

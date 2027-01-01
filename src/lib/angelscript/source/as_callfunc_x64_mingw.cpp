@@ -45,6 +45,8 @@
 #include "as_scriptengine.h"
 #include "as_texts.h"
 #include "as_context.h"
+#include <type_traits>
+#include <string.h>
 
 BEGIN_AS_NAMESPACE
 
@@ -137,6 +139,65 @@ static asQWORD __attribute__((noinline)) CallX64(const asQWORD *args, const asQW
 	return ret;
 }
 
+// apex: a call with at most eight arguments is an ordinary C call of the right shape: Windows passes argument n of the first
+// four in the n-th integer or float register by its type, the rest on the stack
+template<typename R, int M, int I> using PlanArg = typename std::conditional<((M >> I) & 1) != 0, double, asQWORD>::type;
+
+static inline double ArgAs(asQWORD v, double*) { double d; memcpy(&d, &v, 8); return d; }
+static inline asQWORD ArgAs(asQWORD v, asQWORD*) { return v; }
+static inline asQWORD RetAs(double d) { asQWORD v; memcpy(&v, &d, 8); return v; }
+static inline asQWORD RetAs(asQWORD v) { return v; }
+
+template<typename R, int M> static asQWORD PlanCall4(void *f, const asQWORD *a)
+{
+	using A = PlanArg<R, M, 0>; using B = PlanArg<R, M, 1>; using C = PlanArg<R, M, 2>; using D = PlanArg<R, M, 3>;
+	return RetAs(((R (*)(A, B, C, D))f)(ArgAs(a[0], (A*)0), ArgAs(a[1], (B*)0), ArgAs(a[2], (C*)0), ArgAs(a[3], (D*)0)));
+}
+
+template<typename R, int M> static asQWORD PlanCall8(void *f, const asQWORD *a)
+{
+	using A = PlanArg<R, M, 0>; using B = PlanArg<R, M, 1>; using C = PlanArg<R, M, 2>; using D = PlanArg<R, M, 3>;
+	return RetAs(((R (*)(A, B, C, D, asQWORD, asQWORD, asQWORD, asQWORD))f)(ArgAs(a[0], (A*)0), ArgAs(a[1], (B*)0),
+			ArgAs(a[2], (C*)0), ArgAs(a[3], (D*)0), a[4], a[5], a[6], a[7]));
+}
+
+typedef asQWORD (*PlanCall_t)(void*, const asQWORD*);
+#define PLAN_ROW(F, R) { F<R,0>, F<R,1>, F<R,2>, F<R,3>, F<R,4>, F<R,5>, F<R,6>, F<R,7>, F<R,8>, F<R,9>, F<R,10>, F<R,11>, F<R,12>, F<R,13>, F<R,14>, F<R,15> }
+static const PlanCall_t PLAN_CALL[2][2][16] = {
+	{ PLAN_ROW(PlanCall4, asQWORD), PLAN_ROW(PlanCall4, double) },
+	{ PLAN_ROW(PlanCall8, asQWORD), PLAN_ROW(PlanCall8, double) }
+};
+
+static void MakePlan(const asCScriptFunction *descr, const asSSystemFunctionInterface *sf)
+{
+	sf->planState = 2;
+	int slot;
+	switch( sf->callConv )
+	{
+	case ICC_CDECL: slot = 0; break;
+	case ICC_THISCALL: case ICC_VIRTUAL_THISCALL: case ICC_CDECL_OBJFIRST: slot = 1; break;
+	case ICC_CDECL_OBJLAST: slot = 0; break;
+	default: return;
+	}
+	if( sf->hostReturnInMemory )
+		slot++;
+	const asUINT n = descr->parameterTypes.GetLength();
+	if( slot + n + ((sf->callConv == ICC_CDECL_OBJLAST) ? 1 : 0) > 8 )
+		return;
+	sf->planFloats = 0;
+	for( asUINT i = 0; i < n; ++i, ++slot )
+	{
+		const asCDataType &t = descr->parameterTypes[i];
+		if( (t.IsObject() && !t.IsObjectHandle() && !t.IsReference()) || t.GetTokenType() == ttQuestion )
+			return;
+		sf->planQword[i] = (t.GetSizeOnStackDWords() > 1) ? 1 : 0;
+		if( slot < 4 && !t.IsReference() && (t.IsFloatType() || t.IsDoubleType()) )
+			sf->planFloats |= 1 << slot;
+	}
+	sf->planCount = (asBYTE)n;
+	sf->planState = 1;
+}
+
 static asDWORD GetReturnedFloat()
 {
 	volatile asDWORD ret = 0;
@@ -171,6 +232,35 @@ asQWORD CallSystemFunctionNative(asCContext *context, asCScriptFunction *descr, 
 {
 	asCScriptEngine *engine = context->m_engine;
 	asSSystemFunctionInterface *sysFunc = descr->sysFuncIntf;
+
+	if( sysFunc->planState == 0 )
+		MakePlan(descr, sysFunc);
+	if( sysFunc->planState == 1 )
+	{
+		asQWORD a[8];
+		a[0] = a[1] = a[2] = a[3] = 0;
+		int k = 0;
+		void *f = (void*)sysFunc->func;
+		if( sysFunc->hostReturnInMemory )
+			a[k++] = (asQWORD)retPointer;
+		if( sysFunc->callConv != ICC_CDECL && sysFunc->callConv != ICC_CDECL_OBJLAST )
+			a[k++] = (asQWORD)obj;
+		if( sysFunc->callConv == ICC_VIRTUAL_THISCALL )
+			f = (*(void***)obj)[asPWORD(f)>>3];
+		for( int i = 0; i < sysFunc->planCount; ++i )
+		{
+			if( sysFunc->planQword[i] )
+			{
+				a[k++] = *(asQWORD*)args;
+				args += 2;
+			}
+			else
+				a[k++] = *args++;
+		}
+		if( sysFunc->callConv == ICC_CDECL_OBJLAST )
+			a[k++] = (asQWORD)obj;
+		return PLAN_CALL[k > 4][sysFunc->hostReturnFloat ? 1 : 0][sysFunc->planFloats](f, a);
+	}
 
 	asQWORD  retQW             = 0;
 	void    *func              = (void*)sysFunc->func;
